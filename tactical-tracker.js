@@ -128,35 +128,33 @@ document.addEventListener('DOMContentLoaded', () => {
 function initTrackerData() {
     const params = new URLSearchParams(window.location.search);
     const historyIdx = params.get('historyIdx');
+    const resumeSaved = params.get('resume') === '1';
 
-    // 1. Check if history index is requested via URL
+    // 1. Check if a historical match is explicitly requested via URL
     if (historyIdx !== null) {
         const hist = JSON.parse(localStorage.getItem('matchHistory') || '[]');
         if (hist[Number(historyIdx)]) {
-            applyAwimMatchData(hist[Number(historyIdx)]);
+            applyAwimMatchData(hist[Number(historyIdx)], true);
             initDefaultTokenPositions();
             return;
         }
     }
 
-    // 2. Check active matchData from AWIM
+    // 2. Check active matchData from AWIM (bind match/rosters, keep timeline clean for new tracking)
     const activeRaw = localStorage.getItem('matchData');
     const savedTrackerRaw = localStorage.getItem(STORAGE_TRACKER_KEY);
 
     if (activeRaw) {
         try {
             const mData = JSON.parse(activeRaw);
-            applyAwimMatchData(mData);
-            // Merge saved tactical positions/keyframes if same teams
-            if (savedTrackerRaw) {
+            applyAwimMatchData(mData, false);
+            if (resumeSaved && savedTrackerRaw) {
                 const savedT = JSON.parse(savedTrackerRaw);
                 if (savedT.teamA?.name === trackerState.teamA.name && savedT.teamB?.name === trackerState.teamB.name) {
                     trackerState.tokenPositions = savedT.tokenPositions || {};
                     trackerState.keyframes = savedT.keyframes || [];
                     trackerState.customArrows = savedT.customArrows || [];
-                    if (savedT.events?.length && !trackerState.events.length) {
-                        trackerState.events = savedT.events;
-                    }
+                    trackerState.events = Array.isArray(savedT.events) ? savedT.events : [];
                 }
             }
             initDefaultTokenPositions();
@@ -166,8 +164,8 @@ function initTrackerData() {
         }
     }
 
-    // 3. Check saved standalone tactical tracker state
-    if (savedTrackerRaw) {
+    // 3. Resume saved standalone tracker only if explicitly requested; otherwise start clean
+    if (resumeSaved && savedTrackerRaw) {
         try {
             const savedT = JSON.parse(savedTrackerRaw);
             trackerState = { ...trackerState, ...savedT };
@@ -178,20 +176,24 @@ function initTrackerData() {
         }
     }
 
-    // 4. Neutral placeholders
+    // 4. Neutral placeholders with clean empty timeline (0 kejadian)
+    trackerState.events = [];
+    trackerState.scoreA = 0;
+    trackerState.scoreB = 0;
     initDefaultTokenPositions();
 }
 
-function applyAwimMatchData(mData) {
+function applyAwimMatchData(mData, includeEvents = false) {
     if (!mData) return;
     const comp = mData.info?.competition && mData.info.competition !== '-' ? mData.info.competition : 'Pertandingan';
     trackerState.matchTitle = comp;
     trackerState.durationMinutes = Number(mData.info?.duration) || 30;
-    trackerState.currentPeriod = Number(mData.currentPeriod) || 1;
-    trackerState.scoreA = Number(mData.scoreA) || 0;
-    trackerState.scoreB = Number(mData.scoreB) || 0;
+    trackerState.currentPeriod = includeEvents ? (Number(mData.currentPeriod) || 1) : 1;
+    trackerState.scoreA = includeEvents ? (Number(mData.scoreA) || 0) : 0;
+    trackerState.scoreB = includeEvents ? (Number(mData.scoreB) || 0) : 0;
+    trackerState.elapsedSeconds = 0;
 
-    if (mData.timeLeft != null) {
+    if (includeEvents && mData.timeLeft != null) {
         const totalSec = trackerState.durationMinutes * 60;
         trackerState.elapsedSeconds = Math.max(0, totalSec - Number(mData.timeLeft));
     }
@@ -199,7 +201,7 @@ function applyAwimMatchData(mData) {
     trackerState.teamA = normalizeTeamData(mData.teamA, 'Tim A', '#14B8A6');
     trackerState.teamB = normalizeTeamData(mData.teamB, 'Tim B', '#F59E0B');
 
-    if (Array.isArray(mData.events)) {
+    if (includeEvents && Array.isArray(mData.events)) {
         trackerState.events = mData.events.map((ev, idx) => ({
             id: ev.id || `awim_${idx}_${Date.now()}`,
             type: ev.type || 'GOAL',
@@ -213,6 +215,8 @@ function applyAwimMatchData(mData) {
             videoTime: ev.videoTime ?? null,
             note: ev.note || ''
         }));
+    } else {
+        trackerState.events = [];
     }
 }
 
@@ -1231,6 +1235,21 @@ function parseRosterText(text, fallbackTeam) {
     return players.length ? players : fallbackTeam.players;
 }
 
+function clearEventTimeline() {
+    if (trackerState.events.length === 0) {
+        showToast('Timeline sudah kosong');
+        return;
+    }
+    trackerState.events = [];
+    trackerState.scoreA = 0;
+    trackerState.scoreB = 0;
+    trackerState.lastSubText = 'Belum ada pergantian pemain';
+    renderNavbar();
+    renderRosters();
+    renderTimeline();
+    showToast('🗑️ Timeline kejadian dibersihkan');
+}
+
 function applyMatchSetup() {
     trackerState.matchTitle = document.getElementById('setup-match-title').value.trim() || 'Pertandingan';
     trackerState.durationMinutes = Number(document.getElementById('setup-duration').value) || 30;
@@ -1245,6 +1264,13 @@ function applyMatchSetup() {
     trackerState.teamB.players = parseRosterText(document.getElementById('setup-teamB-roster').value, trackerState.teamB);
     trackerState.teamB = normalizeTeamData(trackerState.teamB, 'Tim B', '#F59E0B');
 
+    // Start clean for a newly configured match
+    trackerState.events = [];
+    trackerState.scoreA = 0;
+    trackerState.scoreB = 0;
+    trackerState.keyframes = [];
+    trackerState.lastSubText = 'Belum ada pergantian pemain';
+
     initDefaultTokenPositions(true);
     closeModal('modal-setup');
     renderAll();
@@ -1257,11 +1283,11 @@ function loadFromActiveMatchData() {
         showToast('Tidak ada pertandingan aktif di AWIM');
         return;
     }
-    applyAwimMatchData(JSON.parse(raw));
+    applyAwimMatchData(JSON.parse(raw), false);
     initDefaultTokenPositions(true);
     closeModal('modal-setup');
     renderAll();
-    showToast('Data pertandingan aktif berhasil dimuat');
+    showToast('Roster pertandingan aktif dimuat (timeline bersih)');
 }
 
 function loadFromHistoryIndex(idxStr) {
@@ -1269,7 +1295,7 @@ function loadFromHistoryIndex(idxStr) {
     const hist = JSON.parse(localStorage.getItem('matchHistory') || '[]');
     const item = hist[Number(idxStr)];
     if (!item) return;
-    applyAwimMatchData(item);
+    applyAwimMatchData(item, true);
     initDefaultTokenPositions(true);
     closeModal('modal-setup');
     renderAll();
@@ -1287,10 +1313,12 @@ function resetToNeutralPlaceholders() {
     trackerState.events = [];
     trackerState.keyframes = [];
     trackerState.customArrows = [];
+    trackerState.lastSubText = 'Belum ada pergantian pemain';
+    localStorage.removeItem(STORAGE_TRACKER_KEY);
     initDefaultTokenPositions(true);
     closeModal('modal-setup');
     renderAll();
-    showToast('Direset ke placeholder netral');
+    showToast('Direset ke placeholder netral (0 kejadian)');
 }
 
 // ============================================================
@@ -1731,14 +1759,30 @@ async function toggleAutoTrack() {
     renderCalibrationCanvas();
 }
 
+const DETECTION_INTERVAL_MS = 75; // Target ~10–13+ FPS for fast handball play
+const DETECTION_CANVAS_W = 352;   // Fast downscaled width without freezing UI
+
 function startTrackingLoop() {
     if (!detectionTimer) {
-        detectionTimer = setInterval(() => {
-            const video = document.getElementById('tactical-video');
-            if (autoTrackEnabled && trackerState.mode === 'video' && video && !video.paused && !video.ended) {
-                runDetectionFrame(false);
+        const scheduleNext = async () => {
+            if (!autoTrackEnabled) {
+                detectionTimer = null;
+                return;
             }
-        }, 180); // ~5.5 FPS
+            const t0 = performance.now();
+            const video = document.getElementById('tactical-video');
+            if (trackerState.mode === 'video' && video && !video.paused && !video.ended) {
+                await runDetectionFrame(false);
+            }
+            const elapsed = performance.now() - t0;
+            const delay = Math.max(12, DETECTION_INTERVAL_MS - elapsed);
+            if (autoTrackEnabled) {
+                detectionTimer = setTimeout(scheduleNext, delay);
+            } else {
+                detectionTimer = null;
+            }
+        };
+        detectionTimer = setTimeout(scheduleNext, 20);
     }
     if (!animFrameId) {
         const step = () => {
@@ -1755,7 +1799,7 @@ function startTrackingLoop() {
 
 function stopTrackingLoop() {
     if (detectionTimer) {
-        clearInterval(detectionTimer);
+        clearTimeout(detectionTimer);
         detectionTimer = null;
     }
     if (animFrameId) {
@@ -1784,15 +1828,15 @@ async function runDetectionFrame(forceRun = false) {
 
     isDetecting = true;
     try {
-        const targetW = 480;
+        const targetW = DETECTION_CANVAS_W;
         const ratio = (video.videoHeight || 270) / (video.videoWidth || 480);
-        const targetH = Math.max(160, Math.round(targetW * ratio));
+        const targetH = Math.max(140, Math.round(targetW * ratio));
 
         offscreenCanvas.width = targetW;
         offscreenCanvas.height = targetH;
         offscreenCtx.drawImage(video, 0, 0, targetW, targetH);
 
-        const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.45);
+        const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.44);
         const persons = predictions.filter(p => p.class === 'person');
 
         const hasCourtROI = calibrationPoints.length === 4;
@@ -1831,12 +1875,12 @@ async function runDetectionFrame(forceRun = false) {
             });
         });
 
-        updateTracksWithIoUAndCentroid(detections);
-
         const now = performance.now();
-        if (lastDetectionTimestamp > 0) {
-            const dt = (now - lastDetectionTimestamp) / 1000;
-            if (dt > 0) measuredFps = (0.7 * measuredFps + 0.3 * (1 / dt));
+        const dtSec = lastDetectionTimestamp > 0 ? Math.max(0.03, Math.min(0.5, (now - lastDetectionTimestamp) / 1000)) : 0.08;
+        updateTracksWithIoUAndCentroid(detections, dtSec, now);
+
+        if (lastDetectionTimestamp > 0 && dtSec > 0) {
+            measuredFps = (0.7 * measuredFps + 0.3 * (1 / dtSec));
         }
         lastDetectionTimestamp = now;
         const confirmedCount = activeTracks.filter(tr => tr.hits >= 3).length;
@@ -1897,18 +1941,22 @@ function computeIoU(a, b) {
     return union > 0 ? inter / union : 0;
 }
 
-function updateTracksWithIoUAndCentroid(detections) {
+function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = performance.now()) {
     const usedDet = new Set();
 
     activeTracks.forEach(tr => {
         let bestIdx = -1;
         let bestScore = -1;
+        // Predict short-term centroid for faster handball matching
+        const predCx = tr.cx + (tr.vx || 0) * Math.min(0.15, dtSec);
+        const predCy = tr.cy + (tr.vy || 0) * Math.min(0.15, dtSec);
+
         detections.forEach((det, idx) => {
             if (usedDet.has(idx)) return;
             const iou = computeIoU(tr.bbox, det.bbox);
-            const dist = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
-            if (iou > 0.12 || dist < 0.14) {
-                const score = iou * 2.0 + Math.max(0, 1 - dist * 4);
+            const dist = Math.hypot(predCx - det.cx, predCy - det.cy);
+            if (iou > 0.10 || dist < 0.16) {
+                const score = iou * 2.0 + Math.max(0, 1 - dist * 3.5);
                 if (score > bestScore) {
                     bestScore = score;
                     bestIdx = idx;
@@ -1919,6 +1967,12 @@ function updateTracksWithIoUAndCentroid(detections) {
         if (bestIdx >= 0) {
             usedDet.add(bestIdx);
             const det = detections[bestIdx];
+            // Exponentially smoothed velocity (clamped to avoid spikes)
+            const rawVx = Math.max(-1.2, Math.min(1.2, (det.bbox.x - tr.bbox.x) / dtSec));
+            const rawVy = Math.max(-1.2, Math.min(1.2, (det.bbox.y - tr.bbox.y) / dtSec));
+            tr.vx = (tr.vx || 0) * 0.55 + rawVx * 0.45;
+            tr.vy = (tr.vy || 0) * 0.55 + rawVy * 0.45;
+
             tr.bbox = det.bbox;
             tr.cx = det.cx;
             tr.cy = det.cy;
@@ -1926,8 +1980,12 @@ function updateTracksWithIoUAndCentroid(detections) {
             tr.suggestedTeam = det.suggestedTeam;
             tr.missedFrames = 0;
             tr.hits = (tr.hits || 1) + 1;
+            tr.lastUpdatePerfMs = nowMs;
         } else {
             tr.missedFrames++;
+            // Dampen velocity while undetected
+            tr.vx = (tr.vx || 0) * 0.6;
+            tr.vy = (tr.vy || 0) * 0.6;
         }
     });
 
@@ -1940,20 +1998,23 @@ function updateTracksWithIoUAndCentroid(detections) {
             smoothBbox: { ...det.bbox },
             cx: det.cx,
             cy: det.cy,
+            vx: 0,
+            vy: 0,
             rgb: det.rgb,
             suggestedTeam: det.suggestedTeam,
             missedFrames: 0,
-            hits: 1
+            hits: 1,
+            lastUpdatePerfMs: nowMs
         });
     });
 
-    // Handle lost tracks: mark bound players off-frame after 10 missed frames (~1.8s)
+    // Handle lost tracks: mark bound players off-frame after 18 missed frames (~1.5s at ~12 FPS)
     let offFrameChanged = false;
     activeTracks.forEach(tr => {
         const bound = trackBindings[tr.trackId];
         if (!bound) return;
         const key = `${bound.team}_${bound.nomor}`;
-        if (tr.missedFrames >= 10 && trackerState.tokenPositions[key] && !trackerState.tokenPositions[key].offFrame) {
+        if (tr.missedFrames >= 18 && trackerState.tokenPositions[key] && !trackerState.tokenPositions[key].offFrame) {
             trackerState.tokenPositions[key].offFrame = true;
             offFrameChanged = true;
         } else if (tr.missedFrames === 0 && trackerState.tokenPositions[key]?.offFrame) {
@@ -1965,7 +2026,7 @@ function updateTracksWithIoUAndCentroid(detections) {
     // Clean up stale/expired tracks & orphaned bindings so leftover markers never pile up
     activeTracks = activeTracks.filter(tr => {
         const isBound = Boolean(trackBindings[tr.trackId]);
-        const keep = tr.missedFrames < (isBound ? 14 : 4);
+        const keep = tr.missedFrames < (isBound ? 28 : 6);
         if (!keep && isBound) {
             delete trackBindings[tr.trackId];
         }
@@ -1981,16 +2042,24 @@ function updateTracksWithIoUAndCentroid(detections) {
 function smoothAndRenderTracks() {
     let anyBoundMoved = false;
     let needFullTokenRebuild = false;
-    const alpha = 0.25;
+    const alpha = 0.35;
+    const now = performance.now();
 
     activeTracks.forEach(tr => {
-        tr.smoothBbox.x += (tr.bbox.x - tr.smoothBbox.x) * alpha;
-        tr.smoothBbox.y += (tr.bbox.y - tr.smoothBbox.y) * alpha;
+        // Short-term velocity prediction between detection ticks for responsive fast-break motion
+        const dtPred = tr.missedFrames === 0
+            ? Math.min(0.14, Math.max(0, (now - (tr.lastUpdatePerfMs || now)) / 1000))
+            : 0;
+        const targetX = Math.max(0, Math.min(1 - tr.bbox.w, tr.bbox.x + (tr.vx || 0) * dtPred));
+        const targetY = Math.max(0, Math.min(1 - tr.bbox.h, tr.bbox.y + (tr.vy || 0) * dtPred));
+
+        tr.smoothBbox.x += (targetX - tr.smoothBbox.x) * alpha;
+        tr.smoothBbox.y += (targetY - tr.smoothBbox.y) * alpha;
         tr.smoothBbox.w += (tr.bbox.w - tr.smoothBbox.w) * alpha;
         tr.smoothBbox.h += (tr.bbox.h - tr.smoothBbox.h) * alpha;
 
         const bound = trackBindings[tr.trackId];
-        if (bound && autoFollowEnabled && tr.missedFrames < 10) {
+        if (bound && autoFollowEnabled && tr.missedFrames < 18) {
             // Do not fight manual drag-and-drop override
             const isDraggingThis = dragContext && dragContext.side === bound.team && dragContext.nomor === bound.nomor;
             if (isDraggingThis) return;
@@ -2009,8 +2078,8 @@ function smoothAndRenderTracks() {
                     trackerState.tokenPositions[key].offFrame = false;
                     needFullTokenRebuild = true;
                 }
-                trackerState.tokenPositions[key].x += (courtPt.x - trackerState.tokenPositions[key].x) * alpha;
-                trackerState.tokenPositions[key].y += (courtPt.y - trackerState.tokenPositions[key].y) * alpha;
+                trackerState.tokenPositions[key].x += (courtPt.x - trackerState.tokenPositions[key].x) * 0.32;
+                trackerState.tokenPositions[key].y += (courtPt.y - trackerState.tokenPositions[key].y) * 0.32;
                 if (!updateCourtTokenTransform(key, trackerState.tokenPositions[key].x, trackerState.tokenPositions[key].y)) {
                     needFullTokenRebuild = true;
                 }
