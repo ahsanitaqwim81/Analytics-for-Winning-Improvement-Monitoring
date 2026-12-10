@@ -121,6 +121,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initTrackerData();
     bindVideoEvents();
     bindCourtPointerEvents();
+    initAICalibrationAndOverlay();
     renderAll();
 });
 
@@ -754,8 +755,10 @@ function handleVideoFileSelect(e) {
     if (!file) return;
     const url = URL.createObjectURL(file);
     const video = document.getElementById('tactical-video');
+    currentVideoName = file.name;
     video.src = url;
     setTrackerMode('video');
+    loadSavedCalibration();
     showToast(`Video dimuat: ${file.name}`);
 }
 
@@ -767,6 +770,13 @@ function bindVideoEvents() {
         scrubber.max = video.duration || 100;
         document.getElementById('video-duration-time').textContent = formatSeconds(video.duration || 0);
         renderKeyframeTicks();
+        renderCalibrationCanvas();
+    });
+
+    video.addEventListener('seeked', () => {
+        if (autoTrackEnabled && trackerState.mode === 'video') {
+            runDetectionFrame(true);
+        }
     });
 
     video.addEventListener('timeupdate', () => {
@@ -774,7 +784,9 @@ function bindVideoEvents() {
         document.getElementById('video-current-time').textContent = formatSeconds(video.currentTime);
         if (trackerState.mode === 'video') {
             document.getElementById('nav-timer').textContent = formatSeconds(video.currentTime);
-            interpolateTokensAtTime(video.currentTime);
+            if (!autoTrackEnabled) {
+                interpolateTokensAtTime(video.currentTime);
+            }
         }
     });
 
@@ -1348,4 +1360,754 @@ function showToast(msg) {
     el.classList.add('show');
     clearTimeout(el._timer);
     el._timer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+
+// ============================================================
+// CLIENT-SIDE AI PLAYER TRACKING & 4-POINT HOMOGRAPHY ENGINE
+// ============================================================
+const CALIBRATION_STORAGE_KEY = 'awim_court_calibrations';
+const COURT_DST_CORNERS = [
+    { x: 10,  y: 10 },  // Top-Left
+    { x: 290, y: 10 },  // Top-Right
+    { x: 290, y: 550 }, // Bottom-Right
+    { x: 10,  y: 550 }  // Bottom-Left
+];
+const CALIBRATION_STEP_LABELS = [
+    'Klik Sudut 1/4: Kiri-Atas Lapangan',
+    'Klik Sudut 2/4: Kanan-Atas Lapangan',
+    'Klik Sudut 3/4: Kanan-Bawah Lapangan',
+    'Klik Sudut 4/4: Kiri-Bawah Lapangan'
+];
+
+let cocoModel = null;
+let isModelLoading = false;
+let autoTrackEnabled = false;
+let calibrationMode = false;
+let currentVideoName = 'default';
+
+let calibrationPoints = []; // [{ u, v }] normalized 0..1 on rendered video
+let homographyMatrix = null; // 9-element array
+
+let offscreenCanvas = null;
+let offscreenCtx = null;
+let detectionTimer = null;
+let isDetecting = false;
+let animFrameId = null;
+
+let nextTrackSeq = 1;
+let activeTracks = []; // [{ trackId, bbox, smoothBbox, cx, cy, dominantRgb, suggestedTeam, missedFrames }]
+let trackBindings = {}; // { [trackId]: { team: 'A'|'B', nomor: '...' } }
+let activeBindTrackId = null;
+let lastAutoKeyframeTime = -10;
+let lastDetectionTimestamp = 0;
+let measuredFps = 0;
+
+function initAICalibrationAndOverlay() {
+    offscreenCanvas = document.createElement('canvas');
+    offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
+
+    const canvas = document.getElementById('ai-overlay-canvas');
+    if (canvas) {
+        canvas.addEventListener('click', handleCalibrationClick);
+    }
+    window.addEventListener('resize', () => {
+        renderCalibrationCanvas();
+        renderTrackBoxesDOM();
+    });
+    loadSavedCalibration();
+}
+
+function getCalibrationKey() {
+    return `${trackerState.matchTitle}_${trackerState.teamA.name}_${trackerState.teamB.name}_${currentVideoName}`;
+}
+
+function loadSavedCalibration() {
+    try {
+        const all = JSON.parse(localStorage.getItem(CALIBRATION_STORAGE_KEY) || '{}');
+        const pts = all[getCalibrationKey()];
+        if (Array.isArray(pts) && pts.length === 4) {
+            calibrationPoints = pts;
+            homographyMatrix = computeHomography(pts, COURT_DST_CORNERS);
+        } else {
+            calibrationPoints = [];
+            homographyMatrix = null;
+        }
+    } catch (e) {
+        calibrationPoints = [];
+        homographyMatrix = null;
+    }
+    renderCalibrationCanvas();
+}
+
+function saveCalibrationToStorage() {
+    try {
+        const all = JSON.parse(localStorage.getItem(CALIBRATION_STORAGE_KEY) || '{}');
+        all[getCalibrationKey()] = calibrationPoints;
+        localStorage.setItem(CALIBRATION_STORAGE_KEY, JSON.stringify(all));
+    } catch (e) {
+        console.warn('Gagal simpan kalibrasi:', e);
+    }
+}
+
+// Compute actual rendered video rectangle inside #video-player-wrap (object-fit: contain)
+function getRenderedVideoRect() {
+    const wrap = document.getElementById('video-player-wrap');
+    const video = document.getElementById('tactical-video');
+    const cw = wrap?.clientWidth || 1;
+    const ch = wrap?.clientHeight || 1;
+    const vw = video?.videoWidth || cw;
+    const vh = video?.videoHeight || ch;
+
+    const containerRatio = cw / ch;
+    const videoRatio = vw / vh;
+    let rw, rh, rx, ry;
+    if (videoRatio > containerRatio) {
+        rw = cw;
+        rh = cw / videoRatio;
+        rx = 0;
+        ry = (ch - rh) / 2;
+    } else {
+        rh = ch;
+        rw = ch * videoRatio;
+        rx = (cw - rw) / 2;
+        ry = 0;
+    }
+    return { rx, ry, rw, rh, cw, ch };
+}
+
+function toggleCalibrationMode() {
+    if (trackerState.mode !== 'video') {
+        showToast('Import video terlebih dahulu untuk kalibrasi 4 titik');
+        return;
+    }
+    calibrationMode = !calibrationMode;
+    const btn = document.getElementById('btn-calibrate');
+    const canvas = document.getElementById('ai-overlay-canvas');
+    const banner = document.getElementById('calibration-banner');
+
+    btn.classList.toggle('active', calibrationMode);
+    canvas.classList.toggle('calibrating', calibrationMode);
+    banner.style.display = calibrationMode ? 'flex' : 'none';
+
+    if (calibrationMode && calibrationPoints.length === 4) {
+        document.getElementById('calibration-step-text').textContent = 'Kalibrasi aktif (4 titik tersimpan) — klik Reset untuk ulang';
+    } else if (calibrationMode) {
+        updateCalibrationBannerText();
+    }
+    renderCalibrationCanvas();
+}
+
+function resetCalibration() {
+    calibrationPoints = [];
+    homographyMatrix = null;
+    saveCalibrationToStorage();
+    updateCalibrationBannerText();
+    renderCalibrationCanvas();
+    showToast('Kalibrasi 4 titik direset');
+}
+
+function updateCalibrationBannerText() {
+    const idx = Math.min(3, calibrationPoints.length);
+    const el = document.getElementById('calibration-step-text');
+    if (calibrationPoints.length >= 4) {
+        el.textContent = '✅ 4 Titik Terkalibrasi! Klik Selesai';
+    } else {
+        el.textContent = CALIBRATION_STEP_LABELS[idx];
+    }
+}
+
+function handleCalibrationClick(e) {
+    if (!calibrationMode) return;
+    if (calibrationPoints.length >= 4) {
+        showToast('4 titik sudah lengkap. Klik Reset jika ingin mengulang.');
+        return;
+    }
+    const canvas = document.getElementById('ai-overlay-canvas');
+    const rect = canvas.getBoundingClientRect();
+    const clickX = e.clientX - rect.left;
+    const clickY = e.clientY - rect.top;
+    const { rx, ry, rw, rh } = getRenderedVideoRect();
+
+    const u = Math.max(0, Math.min(1, (clickX - rx) / rw));
+    const v = Math.max(0, Math.min(1, (clickY - ry) / rh));
+    calibrationPoints.push({ u, v });
+
+    if (calibrationPoints.length === 4) {
+        homographyMatrix = computeHomography(calibrationPoints, COURT_DST_CORNERS);
+        saveCalibrationToStorage();
+        showToast('📐 Kalibrasi 4 titik berhasil disimpan!');
+    }
+    updateCalibrationBannerText();
+    renderCalibrationCanvas();
+}
+
+function renderCalibrationCanvas() {
+    const canvas = document.getElementById('ai-overlay-canvas');
+    const wrap = document.getElementById('video-player-wrap');
+    if (!canvas || !wrap) return;
+
+    canvas.width = wrap.clientWidth || 640;
+    canvas.height = wrap.clientHeight || 360;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (!calibrationPoints.length) return;
+    if (!calibrationMode && !autoTrackEnabled) return;
+
+    const { rx, ry, rw, rh } = getRenderedVideoRect();
+    const ptsPx = calibrationPoints.map(p => ({ x: rx + p.u * rw, y: ry + p.v * rh }));
+
+    ctx.save();
+    ctx.strokeStyle = calibrationMode ? '#F59E0B' : 'rgba(245, 158, 11, 0.35)';
+    ctx.lineWidth = calibrationMode ? 2.2 : 1.2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ptsPx.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+    });
+    if (ptsPx.length === 4) ctx.closePath();
+    ctx.stroke();
+
+    if (calibrationMode) {
+        ctx.setLineDash([]);
+        ptsPx.forEach((p, idx) => {
+            ctx.fillStyle = '#F59E0B';
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#0B1B2B';
+            ctx.font = 'bold 10px Barlow, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(idx + 1), p.x, p.y);
+        });
+    }
+    ctx.restore();
+}
+
+// Solve 8x8 homography system using Gaussian elimination
+function computeHomography(srcPts, dstPts) {
+    const A = [];
+    const b = [];
+    for (let i = 0; i < 4; i++) {
+        const { u: x, v: y } = srcPts[i];
+        const { x: X, y: Y } = dstPts[i];
+        A.push([x, y, 1, 0, 0, 0, -x * X, -y * X]);
+        b.push(X);
+        A.push([0, 0, 0, x, y, 1, -x * Y, -y * Y]);
+        b.push(Y);
+    }
+
+    const n = 8;
+    for (let col = 0; col < n; col++) {
+        let maxRow = col;
+        for (let r = col + 1; r < n; r++) {
+            if (Math.abs(A[r][col]) > Math.abs(A[maxRow][col])) maxRow = r;
+        }
+        [A[col], A[maxRow]] = [A[maxRow], A[col]];
+        [b[col], b[maxRow]] = [b[maxRow], b[col]];
+
+        const pivot = A[col][col];
+        if (Math.abs(pivot) < 1e-10) return null;
+
+        for (let r = col + 1; r < n; r++) {
+            const factor = A[r][col] / pivot;
+            b[r] -= factor * b[col];
+            for (let c = col; c < n; c++) {
+                A[r][c] -= factor * A[col][c];
+            }
+        }
+    }
+
+    const h = new Array(8).fill(0);
+    for (let r = n - 1; r >= 0; r--) {
+        let sum = b[r];
+        for (let c = r + 1; c < n; c++) {
+            sum -= A[r][c] * h[c];
+        }
+        h[r] = sum / A[r][r];
+    }
+    h.push(1);
+    return h;
+}
+
+function projectToCourtCoords(u, v) {
+    let cx, cy;
+    if (homographyMatrix) {
+        const h = homographyMatrix;
+        const w = h[6] * u + h[7] * v + h[8];
+        if (Math.abs(w) > 1e-6) {
+            cx = (h[0] * u + h[1] * v + h[2]) / w;
+            cy = (h[3] * u + h[4] * v + h[5]) / w;
+        } else {
+            cx = 10 + u * 280;
+            cy = 10 + v * 540;
+        }
+    } else {
+        // Fallback direct normalized mapping if not calibrated yet
+        cx = 10 + u * 280;
+        cy = 10 + v * 540;
+    }
+    return {
+        x: Math.round(Math.max(18, Math.min(282, cx))),
+        y: Math.round(Math.max(18, Math.min(542, cy)))
+    };
+}
+
+// ============================================================
+// AUTO-TRACK ENGINE (COCO-SSD + CENTROID/IoU + SMOOTHING)
+// ============================================================
+function updateAIStatus(text, stateClass = '') {
+    const el = document.getElementById('ai-track-status');
+    if (!el) return;
+    el.textContent = text;
+    el.className = `tt-ai-status ${stateClass}`;
+}
+
+async function toggleAutoTrack() {
+    const btn = document.getElementById('btn-autotrack');
+    if (trackerState.mode !== 'video') {
+        showToast('Import video (.MP4) terlebih dahulu untuk mengaktifkan Auto-Track');
+        return;
+    }
+
+    autoTrackEnabled = !autoTrackEnabled;
+    btn.classList.toggle('active', autoTrackEnabled);
+    btn.textContent = autoTrackEnabled ? '🤖 Auto-Track: ON' : '🤖 Auto-Track: OFF';
+
+    if (autoTrackEnabled) {
+        if (!cocoModel && !isModelLoading) {
+            isModelLoading = true;
+            updateAIStatus('AI: Memuat Model...', 'loading');
+            try {
+                if (typeof cocoSsd === 'undefined') {
+                    throw new Error('COCO-SSD library belum termuat');
+                }
+                cocoModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+                updateAIStatus('AI: Aktif', 'active');
+                showToast('🤖 Model AI siap! Klik kotak pemain di video untuk menautkan ke roster.');
+            } catch (err) {
+                console.error(err);
+                autoTrackEnabled = false;
+                btn.classList.remove('active');
+                btn.textContent = '🤖 Auto-Track: OFF';
+                updateAIStatus('AI: Gagal Muat', '');
+                showToast('Gagal memuat model AI (periksa koneksi internet untuk CDN pertama kali).');
+                isModelLoading = false;
+                return;
+            }
+            isModelLoading = false;
+        }
+        startTrackingLoop();
+        runDetectionFrame(true);
+    } else {
+        stopTrackingLoop();
+        updateAIStatus('AI: Nonaktif', '');
+        document.getElementById('ai-tracks-layer').innerHTML = '';
+    }
+    renderCalibrationCanvas();
+}
+
+function startTrackingLoop() {
+    if (!detectionTimer) {
+        detectionTimer = setInterval(() => {
+            const video = document.getElementById('tactical-video');
+            if (autoTrackEnabled && trackerState.mode === 'video' && video && !video.paused && !video.ended) {
+                runDetectionFrame(false);
+            }
+        }, 180); // ~5.5 FPS
+    }
+    if (!animFrameId) {
+        const step = () => {
+            if (!autoTrackEnabled) {
+                animFrameId = null;
+                return;
+            }
+            smoothAndRenderTracks();
+            animFrameId = requestAnimationFrame(step);
+        };
+        animFrameId = requestAnimationFrame(step);
+    }
+}
+
+function stopTrackingLoop() {
+    if (detectionTimer) {
+        clearInterval(detectionTimer);
+        detectionTimer = null;
+    }
+    if (animFrameId) {
+        cancelAnimationFrame(animFrameId);
+        animFrameId = null;
+    }
+}
+
+async function runDetectionFrame(forceRun = false) {
+    if (!cocoModel || isDetecting) return;
+    const video = document.getElementById('tactical-video');
+    if (!video || video.readyState < 2 || (!forceRun && video.paused)) return;
+
+    isDetecting = true;
+    try {
+        const targetW = 480;
+        const ratio = (video.videoHeight || 270) / (video.videoWidth || 480);
+        const targetH = Math.max(160, Math.round(targetW * ratio));
+
+        offscreenCanvas.width = targetW;
+        offscreenCanvas.height = targetH;
+        offscreenCtx.drawImage(video, 0, 0, targetW, targetH);
+
+        const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.42);
+        const persons = predictions.filter(p => p.class === 'person');
+
+        const detections = persons.map(p => {
+            const [bx, by, bw, bh] = p.bbox;
+            const bbox = {
+                x: bx / targetW,
+                y: by / targetH,
+                w: bw / targetW,
+                h: bh / targetH
+            };
+            const rgb = sampleUpperTorsoColor(offscreenCtx, bx, by, bw, bh, targetW, targetH);
+            const suggestedTeam = suggestTeamByColor(rgb);
+            return {
+                bbox,
+                cx: bbox.x + bbox.w / 2,
+                cy: bbox.y + bbox.h / 2,
+                rgb,
+                suggestedTeam
+            };
+        });
+
+        updateTracksWithIoUAndCentroid(detections);
+
+        const now = performance.now();
+        if (lastDetectionTimestamp > 0) {
+            const dt = (now - lastDetectionTimestamp) / 1000;
+            if (dt > 0) measuredFps = (0.7 * measuredFps + 0.3 * (1 / dt));
+        }
+        lastDetectionTimestamp = now;
+        updateAIStatus(`AI: ${measuredFps.toFixed(1)} FPS (${activeTracks.length} org)`, 'active');
+    } catch (err) {
+        console.warn('Deteksi frame dilewati:', err);
+    } finally {
+        isDetecting = false;
+    }
+}
+
+function sampleUpperTorsoColor(ctx, bx, by, bw, bh, maxW, maxH) {
+    const sx = Math.max(0, Math.floor(bx + bw * 0.25));
+    const sy = Math.max(0, Math.floor(by + bh * 0.16));
+    const sw = Math.max(2, Math.min(maxW - sx, Math.floor(bw * 0.5)));
+    const sh = Math.max(2, Math.min(maxH - sy, Math.floor(bh * 0.28)));
+    try {
+        const data = ctx.getImageData(sx, sy, sw, sh).data;
+        let r = 0, g = 0, b = 0, count = 0;
+        for (let i = 0; i < data.length; i += 16) {
+            r += data[i];
+            g += data[i + 1];
+            b += data[i + 2];
+            count++;
+        }
+        if (!count) return { r: 128, g: 128, b: 128 };
+        return { r: Math.round(r / count), g: Math.round(g / count), b: Math.round(b / count) };
+    } catch {
+        return { r: 128, g: 128, b: 128 };
+    }
+}
+
+function hexToRgb(hex) {
+    const clean = (hex || '#14B8A6').replace('#', '');
+    const num = parseInt(clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean, 16);
+    return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+}
+
+function suggestTeamByColor(rgb) {
+    const cA = hexToRgb(trackerState.teamA.color);
+    const cB = hexToRgb(trackerState.teamB.color);
+    const distA = Math.hypot(rgb.r - cA.r, rgb.g - cA.g, rgb.b - cA.b);
+    const distB = Math.hypot(rgb.r - cB.r, rgb.g - cB.g, rgb.b - cB.b);
+    return distA <= distB ? 'A' : 'B';
+}
+
+function computeIoU(a, b) {
+    const x1 = Math.max(a.x, b.x);
+    const y1 = Math.max(a.y, b.y);
+    const x2 = Math.min(a.x + a.w, b.x + b.w);
+    const y2 = Math.min(a.y + a.h, b.y + b.h);
+    const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+    const union = a.w * a.h + b.w * b.h - inter;
+    return union > 0 ? inter / union : 0;
+}
+
+function updateTracksWithIoUAndCentroid(detections) {
+    const usedDet = new Set();
+
+    activeTracks.forEach(tr => {
+        let bestIdx = -1;
+        let bestScore = -1;
+        detections.forEach((det, idx) => {
+            if (usedDet.has(idx)) return;
+            const iou = computeIoU(tr.bbox, det.bbox);
+            const dist = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
+            if (iou > 0.12 || dist < 0.14) {
+                const score = iou * 2.0 + Math.max(0, 1 - dist * 4);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIdx = idx;
+                }
+            }
+        });
+
+        if (bestIdx >= 0) {
+            usedDet.add(bestIdx);
+            const det = detections[bestIdx];
+            tr.bbox = det.bbox;
+            tr.cx = det.cx;
+            tr.cy = det.cy;
+            tr.rgb = det.rgb;
+            tr.suggestedTeam = det.suggestedTeam;
+            tr.missedFrames = 0;
+        } else {
+            tr.missedFrames++;
+        }
+    });
+
+    // Spawn new tracks for unmatched detections
+    detections.forEach((det, idx) => {
+        if (usedDet.has(idx)) return;
+        activeTracks.push({
+            trackId: `T${nextTrackSeq++}`,
+            bbox: det.bbox,
+            smoothBbox: { ...det.bbox },
+            cx: det.cx,
+            cy: det.cy,
+            rgb: det.rgb,
+            suggestedTeam: det.suggestedTeam,
+            missedFrames: 0
+        });
+    });
+
+    // Handle lost tracks: mark bound players off-frame after 10 missed frames (~1.8s)
+    let offFrameChanged = false;
+    activeTracks.forEach(tr => {
+        const bound = trackBindings[tr.trackId];
+        if (!bound) return;
+        const key = `${bound.team}_${bound.nomor}`;
+        if (tr.missedFrames >= 10 && trackerState.tokenPositions[key] && !trackerState.tokenPositions[key].offFrame) {
+            trackerState.tokenPositions[key].offFrame = true;
+            offFrameChanged = true;
+        } else if (tr.missedFrames === 0 && trackerState.tokenPositions[key]?.offFrame) {
+            trackerState.tokenPositions[key].offFrame = false;
+            offFrameChanged = true;
+        }
+    });
+
+    // Prune unbound stale tracks quickly, keep bound tracks slightly longer
+    activeTracks = activeTracks.filter(tr => {
+        const isBound = Boolean(trackBindings[tr.trackId]);
+        return tr.missedFrames < (isBound ? 22 : 6);
+    });
+
+    if (offFrameChanged) {
+        renderOffFrameTray();
+        renderRosters();
+    }
+}
+
+function smoothAndRenderTracks() {
+    let anyBoundMoved = false;
+    const alpha = 0.28;
+
+    activeTracks.forEach(tr => {
+        tr.smoothBbox.x += (tr.bbox.x - tr.smoothBbox.x) * alpha;
+        tr.smoothBbox.y += (tr.bbox.y - tr.smoothBbox.y) * alpha;
+        tr.smoothBbox.w += (tr.bbox.w - tr.smoothBbox.w) * alpha;
+        tr.smoothBbox.h += (tr.bbox.h - tr.smoothBbox.h) * alpha;
+
+        const bound = trackBindings[tr.trackId];
+        if (bound && tr.missedFrames < 10) {
+            const footU = tr.smoothBbox.x + tr.smoothBbox.w / 2;
+            const footV = tr.smoothBbox.y + tr.smoothBbox.h;
+            const courtPt = projectToCourtCoords(footU, footV);
+            const key = `${bound.team}_${bound.nomor}`;
+            if (!trackerState.tokenPositions[key]) {
+                trackerState.tokenPositions[key] = { x: courtPt.x, y: courtPt.y, offFrame: false };
+            } else {
+                trackerState.tokenPositions[key].x = courtPt.x;
+                trackerState.tokenPositions[key].y = courtPt.y;
+                trackerState.tokenPositions[key].offFrame = false;
+            }
+            anyBoundMoved = true;
+        }
+    });
+
+    renderTrackBoxesDOM();
+
+    if (anyBoundMoved) {
+        renderCourtTokens();
+        const video = document.getElementById('tactical-video');
+        const t = video?.currentTime || 0;
+        if (Math.abs(t - lastAutoKeyframeTime) >= 1.5) {
+            lastAutoKeyframeTime = t;
+            const snapshot = JSON.parse(JSON.stringify(trackerState.tokenPositions));
+            const existingIdx = trackerState.keyframes.findIndex(k => Math.abs(k.time - t) < 0.5);
+            const kf = { time: Number(t.toFixed(2)), positions: snapshot };
+            if (existingIdx >= 0) trackerState.keyframes[existingIdx] = kf;
+            else trackerState.keyframes.push(kf);
+            trackerState.keyframes.sort((a, b) => a.time - b.time);
+            renderKeyframeTicks();
+        }
+    }
+}
+
+function renderTrackBoxesDOM() {
+    const layer = document.getElementById('ai-tracks-layer');
+    if (!layer || !autoTrackEnabled || trackerState.mode !== 'video') {
+        if (layer) layer.innerHTML = '';
+        return;
+    }
+
+    const { rx, ry, rw, rh } = getRenderedVideoRect();
+    layer.innerHTML = '';
+
+    activeTracks.forEach(tr => {
+        if (tr.missedFrames > 3) return;
+        const b = tr.smoothBbox;
+        const bound = trackBindings[tr.trackId];
+
+        const box = document.createElement('div');
+        box.className = `tt-ai-track-box ${bound ? 'bound-' + bound.team : ''}`;
+        box.style.left = `${rx + b.x * rw}px`;
+        box.style.top = `${ry + b.y * rh}px`;
+        box.style.width = `${Math.max(18, b.w * rw)}px`;
+        box.style.height = `${Math.max(28, b.h * rh)}px`;
+        box.title = bound
+            ? `Terhubung: ${bound.team === 'A' ? trackerState.teamA.name : trackerState.teamB.name} #${bound.nomor} (Klik untuk re-link)`
+            : `Track ${tr.trackId} (Klik untuk tautkan ke pemain)`;
+
+        box.onclick = (e) => {
+            e.stopPropagation();
+            if (e.shiftKey && trackerState.selectedPlayer) {
+                assignTrackToPlayer(tr.trackId, trackerState.selectedPlayer.team, trackerState.selectedPlayer.nomor);
+            } else {
+                openTrackBindModal(tr.trackId);
+            }
+        };
+
+        const pill = document.createElement('div');
+        pill.className = 'tt-ai-track-pill';
+        if (bound) {
+            const tName = bound.team === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
+            pill.textContent = `${tName} #${bound.nomor}`;
+        } else {
+            pill.textContent = `${tr.trackId} (${tr.suggestedTeam === 'A' ? trackerState.teamA.name : trackerState.teamB.name}?)`;
+        }
+
+        const foot = document.createElement('div');
+        foot.className = 'tt-ai-foot-ring';
+
+        box.appendChild(pill);
+        box.appendChild(foot);
+        layer.appendChild(box);
+    });
+}
+
+// ============================================================
+// 1-CLICK PLAYER BINDING & RE-LINKING MODAL
+// ============================================================
+function openTrackBindModal(trackId) {
+    activeBindTrackId = trackId;
+    const tr = activeTracks.find(t => t.trackId === trackId);
+    const bound = trackBindings[trackId];
+
+    document.getElementById('bind-modal-title').textContent = bound
+        ? `🔄 Re-Link Track ${trackId}`
+        : `🤖 Hubungkan Track ${trackId} ke Pemain`;
+
+    const infoEl = document.getElementById('bind-track-info');
+    const rgbStr = tr?.rgb ? `rgb(${tr.rgb.r},${tr.rgb.g},${tr.rgb.b})` : '#64748B';
+    const sugName = tr?.suggestedTeam === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
+    infoEl.innerHTML = `
+        <span>Track ID: <strong>${escapeHtml(trackId)}</strong> | Dugaan Tim: <strong>${escapeHtml(sugName)}</strong></span>
+        <span style="display:inline-flex;align-items:center;gap:5px;">
+            Warna Jersey: <span style="width:14px;height:14px;border-radius:4px;background:${rgbStr};border:1px solid #fff;display:inline-block;"></span>
+        </span>
+    `;
+
+    // 1-Click active player shortcut
+    const quickWrap = document.getElementById('bind-quick-active-wrap');
+    if (trackerState.selectedPlayer) {
+        const { team, nomor } = trackerState.selectedPlayer;
+        const tObj = team === 'A' ? trackerState.teamA : trackerState.teamB;
+        const pObj = tObj.players.find(p => p.nomor === nomor);
+        document.getElementById('btn-bind-active-player').textContent =
+            `⚡ 1-Klik Hubungkan ke ${tObj.name} #${nomor} ${pObj?.nama || ''}`;
+        quickWrap.style.display = 'block';
+    } else {
+        quickWrap.style.display = 'none';
+    }
+
+    document.getElementById('bind-label-A').textContent = `${trackerState.teamA.name} (Court)`;
+    document.getElementById('bind-label-B').textContent = `${trackerState.teamB.name} (Court)`;
+    renderBindTeamList('A');
+    renderBindTeamList('B');
+
+    document.getElementById('btn-unbind-track').style.display = bound ? 'inline-block' : 'none';
+    document.getElementById('modal-track-bind').style.display = 'flex';
+}
+
+function renderBindTeamList(side) {
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    const listEl = document.getElementById(`bind-list-${side}`);
+    listEl.innerHTML = '';
+
+    const courtPlayers = team.players.filter(p => team.playerState[p.nomor] === 'court');
+    courtPlayers.forEach(p => {
+        const existingTrack = Object.keys(trackBindings).find(
+            tid => trackBindings[tid].team === side && trackBindings[tid].nomor === p.nomor
+        );
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `tt-bind-pbtn ${existingTrack ? 'already-bound' : ''}`;
+        btn.innerHTML = `
+            <span>#${escapeHtml(p.nomor)} ${escapeHtml(p.nama)}</span>
+            <span style="font-size:10px;color:var(--text-muted);">${existingTrack ? existingTrack : p.posisi}</span>
+        `;
+        btn.onclick = () => {
+            assignTrackToPlayer(activeBindTrackId, side, p.nomor);
+            closeModal('modal-track-bind');
+        };
+        listEl.appendChild(btn);
+    });
+}
+
+function bindTrackToActivePlayer() {
+    if (!activeBindTrackId || !trackerState.selectedPlayer) return;
+    assignTrackToPlayer(activeBindTrackId, trackerState.selectedPlayer.team, trackerState.selectedPlayer.nomor);
+    closeModal('modal-track-bind');
+}
+
+function assignTrackToPlayer(trackId, side, nomor) {
+    // Remove any previous track bound to this same player (clean re-link)
+    Object.keys(trackBindings).forEach(tid => {
+        if (trackBindings[tid].team === side && trackBindings[tid].nomor === nomor) {
+            delete trackBindings[tid];
+        }
+    });
+    trackBindings[trackId] = { team: side, nomor };
+    selectPlayer(side, nomor);
+    renderTrackBoxesDOM();
+    const teamName = side === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
+    showToast(`🤖 ${trackId} ditautkan ke ${teamName} #${nomor}`);
+}
+
+function unbindCurrentTrack() {
+    if (activeBindTrackId && trackBindings[activeBindTrackId]) {
+        delete trackBindings[activeBindTrackId];
+        renderTrackBoxesDOM();
+        showToast(`Tautan ${activeBindTrackId} dilepas`);
+    }
+    closeModal('modal-track-bind');
 }

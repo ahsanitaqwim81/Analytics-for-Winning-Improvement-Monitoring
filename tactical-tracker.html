@@ -6,6 +6,9 @@
     <title>AWIM HANDBALL STATS - Tactical Live &amp; Video Tracker</title>
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=Barlow:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="tactical-tracker.css">
+    <!-- Client-Side AI Detection (TensorFlow.js + COCO-SSD, 100% Browser-Only) -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js" defer></script>
 </head>
 <body>
 
@@ -66,6 +69,9 @@
         <div class="tt-card-header">
             <div class="tt-card-title">📹 VIDEO REKAMAN / LIVE FEED</div>
             <div class="tt-card-actions">
+                <span class="tt-ai-status" id="ai-track-status" title="Status AI Player Tracking">AI: Siap</span>
+                <button type="button" class="tt-btn-sm tt-ai-toggle" id="btn-autotrack" onclick="toggleAutoTrack()" title="Aktifkan/Matikan Deteksi Pemain Otomatis di Browser">🤖 Auto-Track: OFF</button>
+                <button type="button" class="tt-btn-sm" id="btn-calibrate" onclick="toggleCalibrationMode()" title="Klik 4 sudut lapangan pada video untuk kalibrasi perspektif">📐 Kalibrasi Lapangan (4 Titik)</button>
                 <span class="tt-mode-indicator live" id="feed-mode-indicator">● LIVE MODE</span>
                 <button type="button" class="tt-btn-sm" onclick="triggerVideoImport()">📁 Import Video</button>
             </div>
@@ -94,8 +100,16 @@
             <!-- Video Player Mode Stage -->
             <div class="tt-player-wrap" id="video-player-wrap" style="display:none;">
                 <video id="tactical-video" preload="metadata" playsinline></video>
+                <!-- AI Detection + 4-Point Homography Calibration Layer -->
+                <canvas id="ai-overlay-canvas" class="tt-ai-canvas"></canvas>
+                <div id="ai-tracks-layer" class="tt-ai-tracks-layer"></div>
                 <!-- Optional Visual Marker Overlay on Video -->
                 <div class="tt-video-overlay" id="video-marker-overlay" onclick="handleVideoOverlayClick(event)"></div>
+                <div class="tt-calibration-banner" id="calibration-banner" style="display:none;">
+                    <span id="calibration-step-text">Klik Sudut 1/4: Kiri-Atas Lapangan</span>
+                    <button type="button" class="tt-btn-xxs" onclick="resetCalibration()">↺ Reset</button>
+                    <button type="button" class="tt-btn-xxs" onclick="toggleCalibrationMode()">Selesai</button>
+                </div>
                 <div class="tt-video-overlay-toolbar">
                     <button type="button" class="tt-overlay-toggle" id="btn-toggle-video-markers" onclick="toggleVideoMarkers()" title="Tampilkan/Sembunyikan Marker Visual di Video">
                         📍 Marker Visual: <span id="video-marker-status">ON</span>
@@ -470,6 +484,38 @@
                     <button type="button" class="tt-save-btn" onclick="logSetPlay(document.getElementById('sp-custom').value || 'Set-Play')">Catat</button>
                 </div>
             </div>
+        </div>
+    </div>
+</div>
+
+<!-- MODAL: 1-CLICK AI TRACK BINDING / RE-LINKING -->
+<div class="tt-modal-backdrop" id="modal-track-bind" style="display:none;">
+    <div class="tt-modal">
+        <div class="tt-modal-hdr">
+            <h3 id="bind-modal-title">🤖 Hubungkan Track AI ke Pemain</h3>
+            <button type="button" class="tt-modal-close" onclick="closeModal('modal-track-bind')">&times;</button>
+        </div>
+        <div class="tt-modal-body">
+            <div class="tt-bind-info-row" id="bind-track-info"></div>
+            <div id="bind-quick-active-wrap" style="display:none;">
+                <button type="button" class="tt-save-btn" style="width:100%;" id="btn-bind-active-player" onclick="bindTrackToActivePlayer()">
+                    ⚡ 1-Klik Hubungkan ke Pemain Aktif
+                </button>
+            </div>
+            <div class="tt-bind-teams-grid">
+                <div>
+                    <div class="tt-sub-lbl" id="bind-label-A">Tim A (Court)</div>
+                    <div class="tt-bind-player-list" id="bind-list-A"></div>
+                </div>
+                <div>
+                    <div class="tt-sub-lbl" id="bind-label-B">Tim B (Court)</div>
+                    <div class="tt-bind-player-list" id="bind-list-B"></div>
+                </div>
+            </div>
+        </div>
+        <div class="tt-modal-ftr">
+            <button type="button" class="tt-ctrl-btn danger" id="btn-unbind-track" onclick="unbindCurrentTrack()" style="display:none;">Lepas Tautan</button>
+            <button type="button" class="tt-ctrl-btn" onclick="closeModal('modal-track-bind')">Tutup</button>
         </div>
     </div>
 </div>

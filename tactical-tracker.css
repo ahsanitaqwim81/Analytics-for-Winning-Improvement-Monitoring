@@ -1204,3 +1204,186 @@ button {
     .tt-quicktag-buttons { grid-template-columns: repeat(3, 1fr); }
     .tt-setup-teams-grid { grid-template-columns: 1fr; }
 }
+
+/* ============================================================
+   AI AUTO-TRACKING & 4-POINT CALIBRATION OVERLAYS
+   ============================================================ */
+.tt-ai-status {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 99px;
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+.tt-ai-status.loading {
+    background: var(--amber-soft);
+    border-color: var(--amber);
+    color: var(--amber);
+}
+.tt-ai-status.active {
+    background: var(--teal-soft);
+    border-color: var(--teal);
+    color: var(--teal);
+}
+
+.tt-ai-toggle.active {
+    background: var(--teal);
+    color: #041D1B;
+    border-color: var(--teal);
+    font-weight: 800;
+}
+
+#btn-calibrate.active {
+    background: var(--amber);
+    color: #1F1302;
+    border-color: var(--amber);
+    font-weight: 800;
+}
+
+.tt-ai-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 2;
+}
+.tt-ai-canvas.calibrating {
+    pointer-events: auto;
+    cursor: crosshair;
+    z-index: 6;
+}
+
+.tt-ai-tracks-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 4;
+}
+
+.tt-ai-track-box {
+    position: absolute;
+    border: 2px solid rgba(56, 189, 248, 0.85);
+    border-radius: 6px;
+    pointer-events: auto;
+    cursor: pointer;
+    transition: border-color 0.12s, box-shadow 0.12s;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+.tt-ai-track-box:hover {
+    border-color: #FFFFFF;
+    box-shadow: 0 0 12px rgba(255, 255, 255, 0.55);
+}
+.tt-ai-track-box.bound-A {
+    border-color: var(--teal);
+    box-shadow: 0 0 10px rgba(20, 184, 166, 0.5);
+}
+.tt-ai-track-box.bound-B {
+    border-color: var(--amber);
+    box-shadow: 0 0 10px rgba(245, 158, 11, 0.5);
+}
+
+.tt-ai-track-pill {
+    position: absolute;
+    top: -20px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 1px 6px;
+    border-radius: 99px;
+    font-family: 'Barlow Condensed', sans-serif;
+    font-size: 11px;
+    font-weight: 800;
+    white-space: nowrap;
+    background: rgba(11, 27, 43, 0.9);
+    border: 1px solid rgba(56, 189, 248, 0.85);
+    color: #E0F2FE;
+}
+.tt-ai-track-box.bound-A .tt-ai-track-pill {
+    background: var(--teal);
+    border-color: #FFFFFF;
+    color: #041D1B;
+}
+.tt-ai-track-box.bound-B .tt-ai-track-pill {
+    background: var(--amber);
+    border-color: #FFFFFF;
+    color: #1F1302;
+}
+
+.tt-ai-foot-ring {
+    position: absolute;
+    bottom: -6px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 14px;
+    height: 7px;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    opacity: 0.9;
+}
+
+.tt-calibration-banner {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 8;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: rgba(11, 27, 43, 0.92);
+    border: 1px solid var(--amber);
+    color: #FDE68A;
+    font-size: 11.5px;
+    font-weight: 700;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+
+/* 1-Click Track Binding Modal */
+.tt-bind-info-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: #07131F;
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+}
+
+.tt-bind-teams-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.tt-bind-player-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 5px;
+}
+
+.tt-bind-pbtn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: left;
+}
+.tt-bind-pbtn:hover {
+    border-color: var(--teal);
+    background: rgba(20, 184, 166, 0.16);
+}
+.tt-bind-pbtn.already-bound {
+    border-color: var(--amber);
+    background: var(--amber-soft);
+}
