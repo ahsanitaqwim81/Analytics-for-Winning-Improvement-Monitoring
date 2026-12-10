@@ -1387,3 +1387,13 @@ button {
     border-color: var(--amber);
     background: var(--amber-soft);
 }
+
+/* Unbound AI Ghost Dots on Vertical Court */
+.tt-ai-ghost-group {
+    cursor: pointer;
+    opacity: 0.72;
+    transition: opacity 0.15s;
+}
+.tt-ai-ghost-group:hover {
+    opacity: 1;
+}

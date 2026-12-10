@@ -175,6 +175,7 @@
         </div>
 
         <div class="tt-court-toolbar">
+            <button type="button" class="tt-btn-xs active" id="btn-autofollow" onclick="toggleAutoFollow()" title="Sinkronkan posisi token lapangan secara otomatis dengan AI Tracking">🎯 Auto-Follow: ON</button>
             <button type="button" class="tt-btn-xs active" id="btn-toggle-paths" onclick="toggleMovementPaths()" title="Tampilkan jalur pergerakan / operan">〰️ Jalur</button>
             <button type="button" class="tt-btn-xs" id="btn-draw-pass" onclick="togglePassDrawMode()" title="Klik 2 titik atau pemain untuk menggambar arah operan/lari">✏️ Gambar Arah</button>
             <button type="button" class="tt-btn-xs accent" onclick="captureKeyframe()" title="Simpan posisi token sebagai keyframe di timestamp ini">📌 Keyframe (<span id="keyframe-count">0</span>)</button>
@@ -235,6 +236,8 @@
 
                 <!-- Dynamic Layer: Movement & Pass Paths -->
                 <g id="court-paths-layer"></g>
+                <!-- Dynamic Layer: Unbound AI Ghost Detections -->
+                <g id="court-ai-ghosts-layer"></g>
                 <!-- Dynamic Layer: 14 Player Tokens -->
                 <g id="court-tokens-layer"></g>
             </svg>

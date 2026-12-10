@@ -1383,6 +1383,7 @@ const CALIBRATION_STEP_LABELS = [
 let cocoModel = null;
 let isModelLoading = false;
 let autoTrackEnabled = false;
+let autoFollowEnabled = true;
 let calibrationMode = false;
 let currentVideoName = 'default';
 
@@ -1634,6 +1635,7 @@ function computeHomography(srcPts, dstPts) {
 }
 
 function projectToCourtCoords(u, v) {
+    if (!Number.isFinite(u) || !Number.isFinite(v)) return null;
     let cx, cy;
     if (homographyMatrix) {
         const h = homographyMatrix;
@@ -1642,18 +1644,37 @@ function projectToCourtCoords(u, v) {
             cx = (h[0] * u + h[1] * v + h[2]) / w;
             cy = (h[3] * u + h[4] * v + h[5]) / w;
         } else {
-            cx = 10 + u * 280;
-            cy = 10 + v * 540;
+            return null;
         }
     } else {
         // Fallback direct normalized mapping if not calibrated yet
         cx = 10 + u * 280;
         cy = 10 + v * 540;
     }
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
     return {
-        x: Math.round(Math.max(18, Math.min(282, cx))),
-        y: Math.round(Math.max(18, Math.min(542, cy)))
+        x: Math.max(18, Math.min(282, cx)),
+        y: Math.max(18, Math.min(542, cy))
     };
+}
+
+function toggleAutoFollow() {
+    autoFollowEnabled = !autoFollowEnabled;
+    const btn = document.getElementById('btn-autofollow');
+    if (btn) {
+        btn.classList.toggle('active', autoFollowEnabled);
+        btn.textContent = autoFollowEnabled ? '🎯 Auto-Follow: ON' : '🎯 Auto-Follow: OFF';
+    }
+    showToast(autoFollowEnabled ? '🎯 Auto-Follow aktif: Token mengikuti pemain' : '🎯 Auto-Follow nonaktif: Mode posisi manual');
+}
+
+function updateCourtTokenTransform(key, x, y) {
+    const svg = document.getElementById('handball-court-svg');
+    if (!svg) return false;
+    const g = svg.querySelector(`.tt-token-group[data-key="${key}"]`);
+    if (!g) return false;
+    g.setAttribute('transform', `translate(${x.toFixed(1)}, ${y.toFixed(1)})`);
+    return true;
 }
 
 // ============================================================
@@ -1706,6 +1727,8 @@ async function toggleAutoTrack() {
         stopTrackingLoop();
         updateAIStatus('AI: Nonaktif', '');
         document.getElementById('ai-tracks-layer').innerHTML = '';
+        const ghostLayer = document.getElementById('court-ai-ghosts-layer');
+        if (ghostLayer) ghostLayer.innerHTML = '';
     }
     renderCalibrationCanvas();
 }
@@ -1918,7 +1941,8 @@ function updateTracksWithIoUAndCentroid(detections) {
 
 function smoothAndRenderTracks() {
     let anyBoundMoved = false;
-    const alpha = 0.28;
+    let needFullTokenRebuild = false;
+    const alpha = 0.25;
 
     activeTracks.forEach(tr => {
         tr.smoothBbox.x += (tr.bbox.x - tr.smoothBbox.x) * alpha;
@@ -1927,26 +1951,45 @@ function smoothAndRenderTracks() {
         tr.smoothBbox.h += (tr.bbox.h - tr.smoothBbox.h) * alpha;
 
         const bound = trackBindings[tr.trackId];
-        if (bound && tr.missedFrames < 10) {
+        if (bound && autoFollowEnabled && tr.missedFrames < 10) {
+            // Do not fight manual drag-and-drop override
+            const isDraggingThis = dragContext && dragContext.side === bound.team && dragContext.nomor === bound.nomor;
+            if (isDraggingThis) return;
+
             const footU = tr.smoothBbox.x + tr.smoothBbox.w / 2;
             const footV = tr.smoothBbox.y + tr.smoothBbox.h;
             const courtPt = projectToCourtCoords(footU, footV);
+            if (!courtPt) return;
+
             const key = `${bound.team}_${bound.nomor}`;
             if (!trackerState.tokenPositions[key]) {
                 trackerState.tokenPositions[key] = { x: courtPt.x, y: courtPt.y, offFrame: false };
+                needFullTokenRebuild = true;
             } else {
-                trackerState.tokenPositions[key].x = courtPt.x;
-                trackerState.tokenPositions[key].y = courtPt.y;
-                trackerState.tokenPositions[key].offFrame = false;
+                if (trackerState.tokenPositions[key].offFrame) {
+                    trackerState.tokenPositions[key].offFrame = false;
+                    needFullTokenRebuild = true;
+                }
+                trackerState.tokenPositions[key].x += (courtPt.x - trackerState.tokenPositions[key].x) * alpha;
+                trackerState.tokenPositions[key].y += (courtPt.y - trackerState.tokenPositions[key].y) * alpha;
+                if (!updateCourtTokenTransform(key, trackerState.tokenPositions[key].x, trackerState.tokenPositions[key].y)) {
+                    needFullTokenRebuild = true;
+                }
             }
             anyBoundMoved = true;
         }
     });
 
     renderTrackBoxesDOM();
+    renderUnboundCourtGhosts();
+
+    if (needFullTokenRebuild) {
+        renderCourtTokens();
+        renderOffFrameTray();
+        renderRosters();
+    }
 
     if (anyBoundMoved) {
-        renderCourtTokens();
         const video = document.getElementById('tactical-video');
         const t = video?.currentTime || 0;
         if (Math.abs(t - lastAutoKeyframeTime) >= 1.5) {
@@ -1960,6 +2003,53 @@ function smoothAndRenderTracks() {
             renderKeyframeTicks();
         }
     }
+}
+
+function renderUnboundCourtGhosts() {
+    const layer = document.getElementById('court-ai-ghosts-layer');
+    if (!layer) return;
+    if (!autoTrackEnabled || trackerState.mode !== 'video') {
+        layer.innerHTML = '';
+        return;
+    }
+
+    layer.innerHTML = '';
+    activeTracks.forEach(tr => {
+        if (tr.missedFrames > 3 || trackBindings[tr.trackId]) return;
+        const footU = tr.smoothBbox.x + tr.smoothBbox.w / 2;
+        const footV = tr.smoothBbox.y + tr.smoothBbox.h;
+        const courtPt = projectToCourtCoords(footU, footV);
+        if (!courtPt) return;
+
+        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        g.setAttribute('class', 'tt-ai-ghost-group');
+        g.setAttribute('transform', `translate(${courtPt.x.toFixed(1)}, ${courtPt.y.toFixed(1)})`);
+        g.onclick = () => openTrackBindModal(tr.trackId);
+
+        const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        c.setAttribute('r', '9');
+        c.setAttribute('fill', 'rgba(56, 189, 248, 0.25)');
+        c.setAttribute('stroke', '#38BDF8');
+        c.setAttribute('stroke-width', '1.4');
+        c.setAttribute('stroke-dasharray', '3,2');
+
+        const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        t.setAttribute('text-anchor', 'middle');
+        t.setAttribute('dominant-baseline', 'central');
+        t.setAttribute('fill', '#E0F2FE');
+        t.setAttribute('font-family', 'Barlow Condensed, sans-serif');
+        t.setAttribute('font-size', '8.5');
+        t.setAttribute('font-weight', '700');
+        t.textContent = tr.trackId;
+
+        const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+        title.textContent = `Deteksi AI ${tr.trackId} — Klik untuk tautkan ke pemain`;
+
+        g.appendChild(title);
+        g.appendChild(c);
+        g.appendChild(t);
+        layer.appendChild(g);
+    });
 }
 
 function renderTrackBoxesDOM() {
@@ -2097,8 +2187,26 @@ function assignTrackToPlayer(trackId, side, nomor) {
         }
     });
     trackBindings[trackId] = { team: side, nomor };
+
+    // Immediately project and move bound player's token on Vertical Full Court
+    const tr = activeTracks.find(t => t.trackId === trackId);
+    if (tr) {
+        const footU = tr.smoothBbox.x + tr.smoothBbox.w / 2;
+        const footV = tr.smoothBbox.y + tr.smoothBbox.h;
+        const courtPt = projectToCourtCoords(footU, footV);
+        if (courtPt) {
+            trackerState.tokenPositions[`${side}_${nomor}`] = {
+                x: courtPt.x,
+                y: courtPt.y,
+                offFrame: false
+            };
+        }
+    }
+
     selectPlayer(side, nomor);
     renderTrackBoxesDOM();
+    renderUnboundCourtGhosts();
+    renderOffFrameTray();
     const teamName = side === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
     showToast(`🤖 ${trackId} ditautkan ke ${teamName} #${nomor}`);
 }
