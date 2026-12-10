@@ -1,0 +1,1351 @@
+/* ============================================================
+   AWIM HANDBALL STATS — Tactical Live & Video Tracker
+   tactical-tracker.js
+   ============================================================ */
+
+const STORAGE_TRACKER_KEY = 'awim_tactical_tracker';
+const DEFAULT_POSITIONS_CYCLE = ['GK', 'LW', 'LB', 'CB', 'RB', 'RW', 'PV', 'GK', 'LW', 'LB', 'CB', 'RB', 'RW', 'PV'];
+
+const SUBTYPE_OPTIONS = {
+    GOAL: [
+        { label: '🎯 Shot 9m', value: 'Shot 9m' },
+        { label: '⚡ Fastbreak', value: 'Fastbreak' },
+        { label: '🥅 Shot 7m / Penalti', value: 'Penalti' },
+        { label: '↗️ Backthrought', value: 'Backthrought' },
+        { label: '🔄 Rebound', value: 'Rebound' },
+        { label: '🪽 Wing Shot', value: 'Wing Shot' }
+    ],
+    MISS: [
+        { label: '🎯 Shot 9m (Miss)', value: 'Shot 9m' },
+        { label: '⚡ Fastbreak (Miss)', value: 'Fastbreak' },
+        { label: '🥅 Penalti 7m (Miss)', value: 'Penalti' },
+        { label: '↗️ Backthrought (Miss)', value: 'Backthrought' },
+        { label: '🔄 Rebound (Miss)', value: 'Rebound' },
+        { label: '🧤 Saved by GK', value: 'Saved GK' }
+    ],
+    FOUL: [
+        { label: '🚫 Line Violation', value: 'Line' },
+        { label: '🏃 Travelling', value: 'Travelling' },
+        { label: '🏀 Double Dribbling', value: 'Double Dribbling' },
+        { label: '💥 Offensive Foul', value: 'Offensive Foul' },
+        { label: '✋ Tackle Ringan', value: 'Tackle Ringan' },
+        { label: '🟨 Kartu Kuning', value: 'Kartu Kuning' },
+        { label: '⏱️ 2 Menit Suspensi', value: '2 Menit' },
+        { label: '🟥 Kartu Merah', value: 'Kartu Merah' },
+        { label: '🔵 Kartu Biru', value: 'Kartu Biru' }
+    ]
+};
+
+// Default Vertical Court Formations (300 x 560)
+// Team A attacks TOP (defends BOTTOM), Team B attacks BOTTOM (defends TOP)
+const FORMATION_A_SLOTS = [
+    { x: 150, y: 515 }, // GK
+    { x: 38,  y: 205 }, // LW
+    { x: 85,  y: 165 }, // LB
+    { x: 150, y: 150 }, // CB
+    { x: 215, y: 165 }, // RB
+    { x: 262, y: 205 }, // RW
+    { x: 150, y: 112 }  // PV
+];
+
+const FORMATION_B_SLOTS = [
+    { x: 150, y: 45 },  // GK
+    { x: 250, y: 120 }, // R-Wing def
+    { x: 202, y: 112 }, // R-Back def
+    { x: 168, y: 105 }, // Center def 1
+    { x: 132, y: 105 }, // Center def 2
+    { x: 98,  y: 112 }, // L-Back def
+    { x: 50,  y: 120 }  // L-Wing def
+];
+
+// ============================================================
+// APPLICATION STATE
+// ============================================================
+let trackerState = {
+    mode: 'live', // 'live' | 'video'
+    matchTitle: 'Pertandingan',
+    durationMinutes: 30,
+    currentPeriod: 1,
+    elapsedSeconds: 0,
+    scoreA: 0,
+    scoreB: 0,
+    teamA: createNeutralTeam('A', 'Tim A', '#14B8A6'),
+    teamB: createNeutralTeam('B', 'Tim B', '#F59E0B'),
+    selectedPlayer: null, // { team: 'A'|'B', nomor: '...' }
+    tokenPositions: {},   // key: 'A_<nomor>' -> { x, y, offFrame }
+    keyframes: [],        // [{ time, label, positions }]
+    customArrows: [],     // [{ x1, y1, x2, y2, team }]
+    videoMarkers: [],     // [{ xPct, yPct, label }]
+    events: [],           // [{ id, type, subtype, team, nomor, playerName, timeSec, matchClock, period, videoTime, note }]
+    lastSubText: 'Belum ada pergantian pemain',
+    showPaths: true,
+    showVideoMarkers: true,
+    timelineFilter: 'ALL'
+};
+
+let liveTimerInterval = null;
+let isLiveRunning = false;
+let currentQuickTagType = 'GOAL';
+let passDrawMode = false;
+let passDrawStart = null;
+let dragContext = null;
+
+// ============================================================
+// NEUTRAL PLACEHOLDER GENERATOR
+// ============================================================
+function createNeutralTeam(side, defaultName, defaultColor) {
+    const players = [];
+    const playerState = {};
+    for (let i = 1; i <= 14; i++) {
+        const nomor = String(i);
+        const pos = DEFAULT_POSITIONS_CYCLE[i - 1];
+        players.push({
+            nomor,
+            nama: `#${i}`,
+            posisi: pos
+        });
+        playerState[nomor] = i <= 7 ? 'court' : 'bench';
+    }
+    return {
+        name: defaultName,
+        color: defaultColor,
+        players,
+        playerState
+    };
+}
+
+// ============================================================
+// INITIALIZATION & DYNAMIC DATA BINDING
+// ============================================================
+document.addEventListener('DOMContentLoaded', () => {
+    initTrackerData();
+    bindVideoEvents();
+    bindCourtPointerEvents();
+    renderAll();
+});
+
+function initTrackerData() {
+    const params = new URLSearchParams(window.location.search);
+    const historyIdx = params.get('historyIdx');
+
+    // 1. Check if history index is requested via URL
+    if (historyIdx !== null) {
+        const hist = JSON.parse(localStorage.getItem('matchHistory') || '[]');
+        if (hist[Number(historyIdx)]) {
+            applyAwimMatchData(hist[Number(historyIdx)]);
+            initDefaultTokenPositions();
+            return;
+        }
+    }
+
+    // 2. Check active matchData from AWIM
+    const activeRaw = localStorage.getItem('matchData');
+    const savedTrackerRaw = localStorage.getItem(STORAGE_TRACKER_KEY);
+
+    if (activeRaw) {
+        try {
+            const mData = JSON.parse(activeRaw);
+            applyAwimMatchData(mData);
+            // Merge saved tactical positions/keyframes if same teams
+            if (savedTrackerRaw) {
+                const savedT = JSON.parse(savedTrackerRaw);
+                if (savedT.teamA?.name === trackerState.teamA.name && savedT.teamB?.name === trackerState.teamB.name) {
+                    trackerState.tokenPositions = savedT.tokenPositions || {};
+                    trackerState.keyframes = savedT.keyframes || [];
+                    trackerState.customArrows = savedT.customArrows || [];
+                    if (savedT.events?.length && !trackerState.events.length) {
+                        trackerState.events = savedT.events;
+                    }
+                }
+            }
+            initDefaultTokenPositions();
+            return;
+        } catch (err) {
+            console.warn('Gagal parse matchData:', err);
+        }
+    }
+
+    // 3. Check saved standalone tactical tracker state
+    if (savedTrackerRaw) {
+        try {
+            const savedT = JSON.parse(savedTrackerRaw);
+            trackerState = { ...trackerState, ...savedT };
+            initDefaultTokenPositions();
+            return;
+        } catch (err) {
+            console.warn('Gagal parse saved tracker:', err);
+        }
+    }
+
+    // 4. Neutral placeholders
+    initDefaultTokenPositions();
+}
+
+function applyAwimMatchData(mData) {
+    if (!mData) return;
+    const comp = mData.info?.competition && mData.info.competition !== '-' ? mData.info.competition : 'Pertandingan';
+    trackerState.matchTitle = comp;
+    trackerState.durationMinutes = Number(mData.info?.duration) || 30;
+    trackerState.currentPeriod = Number(mData.currentPeriod) || 1;
+    trackerState.scoreA = Number(mData.scoreA) || 0;
+    trackerState.scoreB = Number(mData.scoreB) || 0;
+
+    if (mData.timeLeft != null) {
+        const totalSec = trackerState.durationMinutes * 60;
+        trackerState.elapsedSeconds = Math.max(0, totalSec - Number(mData.timeLeft));
+    }
+
+    trackerState.teamA = normalizeTeamData(mData.teamA, 'Tim A', '#14B8A6');
+    trackerState.teamB = normalizeTeamData(mData.teamB, 'Tim B', '#F59E0B');
+
+    if (Array.isArray(mData.events)) {
+        trackerState.events = mData.events.map((ev, idx) => ({
+            id: ev.id || `awim_${idx}_${Date.now()}`,
+            type: ev.type || 'GOAL',
+            subtype: ev.subtype || '',
+            team: ev.team || 'A',
+            nomor: String(ev.nomor || ''),
+            playerName: ev.nama || ev.playerName || `#${ev.nomor || '?'}`,
+            matchClock: ev.time || formatSeconds(0),
+            timeSec: parseClockToSec(ev.time),
+            period: ev.period || trackerState.currentPeriod,
+            videoTime: ev.videoTime ?? null,
+            note: ev.note || ''
+        }));
+    }
+}
+
+function normalizeTeamData(teamObj, fallbackName, fallbackColor) {
+    if (!teamObj) return createNeutralTeam('A', fallbackName, fallbackColor);
+    const players = Array.isArray(teamObj.players) && teamObj.players.length > 0
+        ? teamObj.players.slice(0, 14).map((p, idx) => ({
+            nomor: String(p.nomor ?? (idx + 1)),
+            nama: p.nama || `#${p.nomor ?? (idx + 1)}`,
+            posisi: p.posisi || DEFAULT_POSITIONS_CYCLE[idx % 14]
+        }))
+        : createNeutralTeam('A', fallbackName, fallbackColor).players;
+
+    const playerState = { ...(teamObj.playerState || {}) };
+    let courtCount = 0;
+    players.forEach(p => {
+        if (playerState[p.nomor] === 'court') courtCount++;
+    });
+    if (courtCount === 0) {
+        players.forEach((p, idx) => {
+            playerState[p.nomor] = idx < 7 ? 'court' : 'bench';
+        });
+    } else {
+        players.forEach(p => {
+            if (!playerState[p.nomor]) playerState[p.nomor] = 'bench';
+        });
+    }
+
+    return {
+        name: teamObj.name || fallbackName,
+        color: teamObj.color || fallbackColor,
+        players,
+        playerState
+    };
+}
+
+function initDefaultTokenPositions(forceReset = false) {
+    ['A', 'B'].forEach(side => {
+        const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+        const slots = side === 'A' ? FORMATION_A_SLOTS : FORMATION_B_SLOTS;
+        const courtPlayers = team.players.filter(p => team.playerState[p.nomor] === 'court').slice(0, 7);
+
+        courtPlayers.forEach((p, idx) => {
+            const key = `${side}_${p.nomor}`;
+            if (forceReset || !trackerState.tokenPositions[key]) {
+                const slot = slots[idx] || { x: 150, y: side === 'A' ? 340 : 220 };
+                trackerState.tokenPositions[key] = {
+                    x: slot.x,
+                    y: slot.y,
+                    offFrame: false
+                };
+            }
+        });
+    });
+}
+
+// ============================================================
+// RENDERING PIPELINE
+// ============================================================
+function renderAll() {
+    renderNavbar();
+    renderModeUI();
+    renderRosters();
+    renderCourtTokens();
+    renderCourtPaths();
+    renderOffFrameTray();
+    renderTimeline();
+    renderKeyframeTicks();
+    updateSelectedBanner();
+}
+
+function renderNavbar() {
+    document.getElementById('nav-match-title').textContent = trackerState.matchTitle || 'Pertandingan';
+    document.getElementById('nav-team-a-name').textContent = trackerState.teamA.name;
+    document.getElementById('nav-team-b-name').textContent = trackerState.teamB.name;
+    document.getElementById('nav-score-a').textContent = trackerState.scoreA;
+    document.getElementById('nav-score-b').textContent = trackerState.scoreB;
+    document.getElementById('nav-period').textContent = `BABAK ${trackerState.currentPeriod}`;
+
+    const clockStr = trackerState.mode === 'video'
+        ? formatSeconds(document.getElementById('tactical-video')?.currentTime || 0)
+        : formatSeconds(trackerState.elapsedSeconds);
+    document.getElementById('nav-timer').textContent = clockStr;
+    document.getElementById('live-big-clock').textContent = formatSeconds(trackerState.elapsedSeconds);
+
+    document.getElementById('court-label-top').textContent = `GAWANG ${trackerState.teamB.name.toUpperCase()}`;
+    document.getElementById('court-label-bottom').textContent = `GAWANG ${trackerState.teamA.name.toUpperCase()}`;
+}
+
+function renderModeUI() {
+    const isVideo = trackerState.mode === 'video';
+    document.getElementById('btn-mode-live').classList.toggle('active', !isVideo);
+    document.getElementById('btn-mode-video').classList.toggle('active', isVideo);
+
+    const ind = document.getElementById('feed-mode-indicator');
+    ind.className = `tt-mode-indicator ${isVideo ? 'video' : 'live'}`;
+    ind.textContent = isVideo ? '▶ VIDEO PLAYBACK' : '● LIVE MODE';
+
+    document.getElementById('live-stage').style.display = isVideo ? 'none' : 'flex';
+    document.getElementById('video-player-wrap').style.display = isVideo ? 'flex' : 'none';
+    document.getElementById('video-controls-bar').classList.toggle('disabled', !isVideo);
+}
+
+// ============================================================
+// ROSTER RENDERING (14 vs 14) & INSTANT SUB
+// ============================================================
+function renderRosters() {
+    renderTeamRoster('A');
+    renderTeamRoster('B');
+    document.getElementById('last-sub-status').textContent = `🔄 Substitusi Terakhir: ${trackerState.lastSubText}`;
+}
+
+function renderTeamRoster(side) {
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    document.getElementById(`roster-title-${side}`).textContent = team.name;
+    document.getElementById(`dot-team-${side.toLowerCase()}`).style.background = team.color;
+
+    const courtEl = document.getElementById(`roster-court-${side}`);
+    const benchEl = document.getElementById(`roster-bench-${side}`);
+    courtEl.innerHTML = '';
+    benchEl.innerHTML = '';
+
+    let courtCount = 0;
+    let benchCount = 0;
+
+    team.players.forEach(p => {
+        const isCourt = team.playerState[p.nomor] === 'court';
+        if (isCourt) courtCount++; else benchCount++;
+
+        const key = `${side}_${p.nomor}`;
+        const posData = trackerState.tokenPositions[key];
+        const isOffFrame = Boolean(posData?.offFrame);
+        const isSelected = trackerState.selectedPlayer?.team === side && trackerState.selectedPlayer?.nomor === p.nomor;
+
+        const chip = document.createElement('div');
+        chip.className = `tt-player-chip ${side === 'B' ? 'tt-team-b-chip' : ''} ${isCourt ? '' : 'bench'} ${isOffFrame ? 'off-frame' : ''} ${isSelected ? 'selected' : ''}`;
+        chip.onclick = () => selectPlayer(side, p.nomor);
+
+        chip.innerHTML = `
+            <div class="tt-p-main">
+                <span class="tt-p-num" style="color:${team.color}">#${escapeHtml(p.nomor)}</span>
+                <span class="tt-p-name" title="${escapeHtml(p.nama)}">${escapeHtml(p.nama)}</span>
+            </div>
+            <div class="tt-p-meta">
+                ${isOffFrame ? '<span title="Off-Camera">📷</span>' : ''}
+                <span class="tt-p-pos">${escapeHtml(p.posisi)}</span>
+                <button type="button" class="tt-p-sub-btn" title="Tukar Pemain (Sub)" onclick="event.stopPropagation(); openSubModalForPlayer('${side}','${escapeHtml(p.nomor)}')">🔄</button>
+            </div>
+        `;
+
+        if (isCourt) courtEl.appendChild(chip);
+        else benchEl.appendChild(chip);
+    });
+
+    document.getElementById(`court-count-${side}`).textContent = `${courtCount} Court / ${benchCount} Bench`;
+}
+
+function selectPlayer(side, nomor) {
+    trackerState.selectedPlayer = { team: side, nomor };
+    renderRosters();
+    renderCourtTokens();
+    updateSelectedBanner();
+}
+
+function updateSelectedBanner() {
+    const lbl = document.getElementById('active-player-label');
+    if (!trackerState.selectedPlayer) {
+        lbl.textContent = 'Belum dipilih (klik roster / token lapangan)';
+        return;
+    }
+    const { team, nomor } = trackerState.selectedPlayer;
+    const tObj = team === 'A' ? trackerState.teamA : trackerState.teamB;
+    const pObj = tObj.players.find(p => p.nomor === nomor);
+    const off = trackerState.tokenPositions[`${team}_${nomor}`]?.offFrame ? ' [Off-Camera]' : '';
+    lbl.textContent = `${tObj.name} — #${nomor} ${pObj ? pObj.nama : ''} (${pObj?.posisi || ''})${off}`;
+}
+
+// ============================================================
+// VERTICAL FULL COURT TOKENS, DRAG & DROP, OFF-FRAME TRAY
+// ============================================================
+function renderCourtTokens() {
+    const layer = document.getElementById('court-tokens-layer');
+    layer.innerHTML = '';
+
+    ['A', 'B'].forEach(side => {
+        const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+        const courtPlayers = team.players.filter(p => team.playerState[p.nomor] === 'court');
+
+        courtPlayers.forEach((p, idx) => {
+            const key = `${side}_${p.nomor}`;
+            if (!trackerState.tokenPositions[key]) {
+                const slots = side === 'A' ? FORMATION_A_SLOTS : FORMATION_B_SLOTS;
+                const slot = slots[idx] || { x: 150, y: side === 'A' ? 340 : 220 };
+                trackerState.tokenPositions[key] = { x: slot.x, y: slot.y, offFrame: false };
+            }
+            const pos = trackerState.tokenPositions[key];
+            if (pos.offFrame) return; // Hidden from court SVG when off-camera
+
+            const isSelected = trackerState.selectedPlayer?.team === side && trackerState.selectedPlayer?.nomor === p.nomor;
+            const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+            g.setAttribute('class', `tt-token-group ${isSelected ? 'selected' : ''}`);
+            g.setAttribute('transform', `translate(${pos.x}, ${pos.y})`);
+            g.dataset.key = key;
+            g.dataset.team = side;
+            g.dataset.nomor = p.nomor;
+
+            const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            circle.setAttribute('r', '13');
+            circle.setAttribute('fill', team.color);
+            circle.setAttribute('stroke', isSelected ? '#FFFFFF' : '#0B1B2B');
+            circle.setAttribute('stroke-width', isSelected ? '2.8' : '2');
+            circle.setAttribute('class', 'tt-token-ring');
+
+            const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            text.setAttribute('text-anchor', 'middle');
+            text.setAttribute('dominant-baseline', 'central');
+            text.setAttribute('fill', '#06101A');
+            text.setAttribute('font-family', 'Barlow Condensed, sans-serif');
+            text.setAttribute('font-weight', '800');
+            text.setAttribute('font-size', '12');
+            text.textContent = p.nomor;
+
+            const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+            title.textContent = `${team.name} #${p.nomor} ${p.nama} (${p.posisi})`;
+
+            g.appendChild(title);
+            g.appendChild(circle);
+            g.appendChild(text);
+
+            g.addEventListener('pointerdown', (e) => onTokenPointerDown(e, side, p.nomor));
+            layer.appendChild(g);
+        });
+    });
+}
+
+function bindCourtPointerEvents() {
+    const svg = document.getElementById('handball-court-svg');
+
+    svg.addEventListener('pointermove', (e) => {
+        if (!dragContext) return;
+        const pt = clientToSvgCoords(svg, e.clientX, e.clientY);
+        const clampedX = Math.max(18, Math.min(282, pt.x));
+        const clampedY = Math.max(18, Math.min(542, pt.y));
+
+        const key = `${dragContext.side}_${dragContext.nomor}`;
+        trackerState.tokenPositions[key].x = Math.round(clampedX);
+        trackerState.tokenPositions[key].y = Math.round(clampedY);
+
+        const g = svg.querySelector(`.tt-token-group[data-key="${key}"]`);
+        if (g) g.setAttribute('transform', `translate(${clampedX}, ${clampedY})`);
+    });
+
+    window.addEventListener('pointerup', (e) => {
+        if (!dragContext) return;
+        const tray = document.getElementById('offframe-tray').getBoundingClientRect();
+        if (e.clientY >= tray.top && e.clientX >= tray.left && e.clientX <= tray.right) {
+            const key = `${dragContext.side}_${dragContext.nomor}`;
+            trackerState.tokenPositions[key].offFrame = true;
+            showToast(`#${dragContext.nomor} ditandai Off-Camera / Out of Frame`);
+        }
+        dragContext = null;
+        renderCourtTokens();
+        renderCourtPaths();
+        renderOffFrameTray();
+        renderRosters();
+        updateSelectedBanner();
+    });
+
+    svg.addEventListener('click', (e) => {
+        if (!passDrawMode) return;
+        const pt = clientToSvgCoords(svg, e.clientX, e.clientY);
+        if (!passDrawStart) {
+            passDrawStart = pt;
+            showToast('Klik titik tujuan operan / pergerakan');
+        } else {
+            const team = trackerState.selectedPlayer?.team || 'A';
+            trackerState.customArrows.push({
+                x1: Math.round(passDrawStart.x),
+                y1: Math.round(passDrawStart.y),
+                x2: Math.round(pt.x),
+                y2: Math.round(pt.y),
+                team
+            });
+            passDrawStart = null;
+            passDrawMode = false;
+            document.getElementById('btn-draw-pass').classList.remove('active');
+            renderCourtPaths();
+        }
+    });
+}
+
+function onTokenPointerDown(e, side, nomor) {
+    if (passDrawMode) return;
+    e.stopPropagation();
+    selectPlayer(side, nomor);
+    dragContext = { side, nomor };
+}
+
+function clientToSvgCoords(svg, clientX, clientY) {
+    const rect = svg.getBoundingClientRect();
+    const x = ((clientX - rect.left) / rect.width) * 300;
+    const y = ((clientY - rect.top) / rect.height) * 560;
+    return { x, y };
+}
+
+function renderOffFrameTray() {
+    const list = document.getElementById('offframe-list');
+    const items = [];
+    ['A', 'B'].forEach(side => {
+        const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+        team.players.forEach(p => {
+            if (team.playerState[p.nomor] !== 'court') return;
+            const pos = trackerState.tokenPositions[`${side}_${p.nomor}`];
+            if (pos?.offFrame) {
+                items.push({ side, teamName: team.name, p });
+            }
+        });
+    });
+
+    if (items.length === 0) {
+        list.innerHTML = '<span class="tt-offframe-empty">Semua pemain terlihat di frame. Klik "± Tandai" atau seret ke sini jika pemain di luar kamera.</span>';
+        return;
+    }
+
+    list.innerHTML = '';
+    items.forEach(({ side, teamName, p }) => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `tt-offframe-chip ${side === 'A' ? 'team-a' : 'team-b'}`;
+        chip.title = `Klik untuk mengembalikan ${teamName} #${p.nomor} ke lapangan`;
+        chip.textContent = `${teamName} #${p.nomor} ↩`;
+        chip.onclick = () => {
+            trackerState.tokenPositions[`${side}_${p.nomor}`].offFrame = false;
+            renderCourtTokens();
+            renderOffFrameTray();
+            renderRosters();
+            updateSelectedBanner();
+        };
+        list.appendChild(chip);
+    });
+}
+
+function toggleSelectedOffFrame() {
+    if (!trackerState.selectedPlayer) {
+        showToast('Pilih pemain terlebih dahulu di roster atau peta taktis');
+        return;
+    }
+    const { team, nomor } = trackerState.selectedPlayer;
+    const key = `${team}_${nomor}`;
+    if (!trackerState.tokenPositions[key]) {
+        trackerState.tokenPositions[key] = { x: 150, y: 280, offFrame: false };
+    }
+    trackerState.tokenPositions[key].offFrame = !trackerState.tokenPositions[key].offFrame;
+    renderCourtTokens();
+    renderOffFrameTray();
+    renderRosters();
+    updateSelectedBanner();
+}
+
+function resetCourtFormation() {
+    initDefaultTokenPositions(true);
+    trackerState.customArrows = [];
+    renderCourtTokens();
+    renderCourtPaths();
+    renderOffFrameTray();
+    renderRosters();
+    showToast('Formasi lapangan dikembalikan ke posisi awal');
+}
+
+// ============================================================
+// MOVEMENT PATHS & KEYFRAME INTERPOLATION
+// ============================================================
+function toggleMovementPaths() {
+    trackerState.showPaths = !trackerState.showPaths;
+    document.getElementById('btn-toggle-paths').classList.toggle('active', trackerState.showPaths);
+    renderCourtPaths();
+}
+
+function togglePassDrawMode() {
+    passDrawMode = !passDrawMode;
+    passDrawStart = null;
+    document.getElementById('btn-draw-pass').classList.toggle('active', passDrawMode);
+    if (passDrawMode) showToast('Mode Gambar Arah: Klik titik awal lalu titik tujuan di lapangan');
+}
+
+function renderCourtPaths() {
+    const layer = document.getElementById('court-paths-layer');
+    layer.innerHTML = '';
+    if (!trackerState.showPaths) return;
+
+    // Draw custom pass/run arrows
+    trackerState.customArrows.forEach(arr => {
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        line.setAttribute('x1', arr.x1);
+        line.setAttribute('y1', arr.y1);
+        line.setAttribute('x2', arr.x2);
+        line.setAttribute('y2', arr.y2);
+        line.setAttribute('stroke', arr.team === 'A' ? '#14B8A6' : '#F59E0B');
+        line.setAttribute('stroke-width', '2.2');
+        line.setAttribute('stroke-dasharray', '4,3');
+        line.setAttribute('marker-end', arr.team === 'A' ? 'url(#arrow-teal)' : 'url(#arrow-amber)');
+        layer.appendChild(line);
+    });
+}
+
+function captureKeyframe() {
+    const time = trackerState.mode === 'video'
+        ? (document.getElementById('tactical-video').currentTime || 0)
+        : trackerState.elapsedSeconds;
+
+    const snapshot = JSON.parse(JSON.stringify(trackerState.tokenPositions));
+    const existingIdx = trackerState.keyframes.findIndex(k => Math.abs(k.time - time) < 0.4);
+    const kf = { time: Number(time.toFixed(2)), positions: snapshot };
+
+    if (existingIdx >= 0) trackerState.keyframes[existingIdx] = kf;
+    else trackerState.keyframes.push(kf);
+
+    trackerState.keyframes.sort((a, b) => a.time - b.time);
+    renderKeyframeTicks();
+    showToast(`Keyframe disimpan pada ${formatSeconds(time)}`);
+}
+
+function renderKeyframeTicks() {
+    document.getElementById('keyframe-count').textContent = trackerState.keyframes.length;
+    const ticksEl = document.getElementById('keyframe-ticks');
+    ticksEl.innerHTML = '';
+    const video = document.getElementById('tactical-video');
+    const dur = video?.duration || 0;
+    if (!dur) return;
+
+    trackerState.keyframes.forEach(kf => {
+        const pct = Math.min(100, Math.max(0, (kf.time / dur) * 100));
+        const tick = document.createElement('div');
+        tick.className = 'tt-kf-tick';
+        tick.style.left = `${pct}%`;
+        tick.title = `Keyframe ${formatSeconds(kf.time)}`;
+        ticksEl.appendChild(tick);
+    });
+}
+
+function interpolateTokensAtTime(t) {
+    const kfs = trackerState.keyframes;
+    if (!kfs.length) return;
+
+    if (t <= kfs[0].time) {
+        applyKeyframePositions(kfs[0].positions);
+        return;
+    }
+    if (t >= kfs[kfs.length - 1].time) {
+        applyKeyframePositions(kfs[kfs.length - 1].positions);
+        return;
+    }
+
+    for (let i = 0; i < kfs.length - 1; i++) {
+        const k1 = kfs[i];
+        const k2 = kfs[i + 1];
+        if (t >= k1.time && t <= k2.time) {
+            const ratio = (k2.time - k1.time) > 0 ? (t - k1.time) / (k2.time - k1.time) : 0;
+            Object.keys(k1.positions).forEach(key => {
+                const p1 = k1.positions[key];
+                const p2 = k2.positions[key] || p1;
+                trackerState.tokenPositions[key] = {
+                    x: p1.x + (p2.x - p1.x) * ratio,
+                    y: p1.y + (p2.y - p1.y) * ratio,
+                    offFrame: ratio < 0.5 ? p1.offFrame : p2.offFrame
+                };
+            });
+            renderCourtTokens();
+            renderOffFrameTray();
+            break;
+        }
+    }
+}
+
+function applyKeyframePositions(posMap) {
+    Object.keys(posMap).forEach(key => {
+        trackerState.tokenPositions[key] = { ...posMap[key] };
+    });
+    renderCourtTokens();
+    renderOffFrameTray();
+}
+
+// ============================================================
+// LIVE CLOCK & VIDEO IMPORT / PLAYBACK
+// ============================================================
+function setTrackerMode(mode) {
+    trackerState.mode = mode;
+    if (mode === 'video' && isLiveRunning) toggleLiveClock();
+    renderModeUI();
+    renderNavbar();
+}
+
+function toggleLiveClock() {
+    const btn = document.getElementById('btn-live-toggle');
+    const dot = document.getElementById('live-rec-dot');
+    const txt = document.getElementById('live-status-text');
+
+    if (isLiveRunning) {
+        clearInterval(liveTimerInterval);
+        liveTimerInterval = null;
+        isLiveRunning = false;
+        btn.textContent = '▶ Lanjutkan';
+        dot.classList.remove('running');
+        txt.textContent = 'LIVE PAUSED';
+    } else {
+        isLiveRunning = true;
+        btn.textContent = '⏸ Pause Timer';
+        dot.classList.add('running');
+        txt.textContent = 'LIVE TRACKING AKTIF';
+        liveTimerInterval = setInterval(() => {
+            trackerState.elapsedSeconds++;
+            renderNavbar();
+        }, 1000);
+    }
+}
+
+function adjustLiveClock(deltaSec) {
+    trackerState.elapsedSeconds = Math.max(0, trackerState.elapsedSeconds + deltaSec);
+    renderNavbar();
+}
+
+function resetLiveClock() {
+    if (isLiveRunning) toggleLiveClock();
+    trackerState.elapsedSeconds = 0;
+    renderNavbar();
+}
+
+function nextPeriod() {
+    trackerState.currentPeriod++;
+    renderNavbar();
+    showToast(`Masuk Babak ${trackerState.currentPeriod}`);
+}
+
+function triggerVideoImport() {
+    document.getElementById('video-file-input').click();
+}
+
+function handleVideoFileSelect(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const video = document.getElementById('tactical-video');
+    video.src = url;
+    setTrackerMode('video');
+    showToast(`Video dimuat: ${file.name}`);
+}
+
+function bindVideoEvents() {
+    const video = document.getElementById('tactical-video');
+    const scrubber = document.getElementById('video-scrubber');
+
+    video.addEventListener('loadedmetadata', () => {
+        scrubber.max = video.duration || 100;
+        document.getElementById('video-duration-time').textContent = formatSeconds(video.duration || 0);
+        renderKeyframeTicks();
+    });
+
+    video.addEventListener('timeupdate', () => {
+        scrubber.value = video.currentTime;
+        document.getElementById('video-current-time').textContent = formatSeconds(video.currentTime);
+        if (trackerState.mode === 'video') {
+            document.getElementById('nav-timer').textContent = formatSeconds(video.currentTime);
+            interpolateTokensAtTime(video.currentTime);
+        }
+    });
+
+    video.addEventListener('play', () => {
+        document.getElementById('btn-video-play').textContent = '⏸ Pause';
+    });
+    video.addEventListener('pause', () => {
+        document.getElementById('btn-video-play').textContent = '▶ Play';
+    });
+}
+
+function toggleVideoPlay() {
+    const video = document.getElementById('tactical-video');
+    if (!video.src) {
+        triggerVideoImport();
+        return;
+    }
+    if (video.paused) video.play();
+    else video.pause();
+}
+
+function seekRelative(sec) {
+    const video = document.getElementById('tactical-video');
+    if (!video.src) return;
+    video.currentTime = Math.max(0, Math.min(video.duration || 0, video.currentTime + sec));
+}
+
+function seekVideoFromScrubber(val) {
+    const video = document.getElementById('tactical-video');
+    if (!video.src) return;
+    video.currentTime = Number(val);
+}
+
+function setPlaybackSpeed(rate) {
+    const video = document.getElementById('tactical-video');
+    video.playbackRate = rate;
+    document.querySelectorAll('.tt-speed-btn').forEach(b => {
+        b.classList.toggle('active', Number(b.dataset.speed) === rate);
+    });
+}
+
+function setVideoVolume(val) {
+    const video = document.getElementById('tactical-video');
+    video.volume = Number(val);
+    video.muted = Number(val) === 0;
+}
+
+function toggleMute() {
+    const video = document.getElementById('tactical-video');
+    video.muted = !video.muted;
+    document.getElementById('btn-mute').textContent = video.muted ? '🔇' : '🔊';
+}
+
+function toggleVideoFullscreen() {
+    const wrap = document.getElementById('video-player-wrap');
+    if (!document.fullscreenElement) wrap.requestFullscreen?.();
+    else document.exitFullscreen?.();
+}
+
+function handleVideoOverlayClick(e) {
+    if (!trackerState.showVideoMarkers) return;
+    const overlay = document.getElementById('video-marker-overlay');
+    const rect = overlay.getBoundingClientRect();
+    const xPct = ((e.clientX - rect.left) / rect.width) * 100;
+    const yPct = ((e.clientY - rect.top) / rect.height) * 100;
+    const label = trackerState.selectedPlayer ? `#${trackerState.selectedPlayer.nomor}` : `${trackerState.videoMarkers.length + 1}`;
+    trackerState.videoMarkers.push({ xPct, yPct, label });
+    renderVideoMarkers();
+}
+
+function renderVideoMarkers() {
+    const overlay = document.getElementById('video-marker-overlay');
+    overlay.innerHTML = '';
+    trackerState.videoMarkers.forEach(m => {
+        const pin = document.createElement('div');
+        pin.className = 'tt-video-pin';
+        pin.style.left = `${m.xPct}%`;
+        pin.style.top = `${m.yPct}%`;
+        pin.textContent = m.label;
+        overlay.appendChild(pin);
+    });
+}
+
+function toggleVideoMarkers() {
+    trackerState.showVideoMarkers = !trackerState.showVideoMarkers;
+    document.getElementById('video-marker-status').textContent = trackerState.showVideoMarkers ? 'ON' : 'OFF';
+    document.getElementById('video-marker-overlay').classList.toggle('hidden-markers', !trackerState.showVideoMarkers);
+}
+
+function clearVideoMarkers() {
+    trackerState.videoMarkers = [];
+    renderVideoMarkers();
+}
+
+// ============================================================
+// QUICK TAGS (GOL, MISS, FOUL, LINE, SUB, SET-PLAY)
+// ============================================================
+function openQuickTagModal(type) {
+    currentQuickTagType = type;
+    const titleMap = {
+        GOAL: '⚽ Catat GOL',
+        MISS: '❌ Catat MISS / Tembakan Gagal',
+        FOUL: '⚠️ Catat FOUL / Pelanggaran'
+    };
+    document.getElementById('quicktag-modal-title').textContent = titleMap[type] || 'Catat Kejadian';
+
+    const teamSel = document.getElementById('qt-team');
+    teamSel.options[0].text = trackerState.teamA.name;
+    teamSel.options[1].text = trackerState.teamB.name;
+    if (trackerState.selectedPlayer) teamSel.value = trackerState.selectedPlayer.team;
+
+    populateQuickTagPlayers();
+
+    const grid = document.getElementById('qt-subtype-grid');
+    grid.innerHTML = '';
+    (SUBTYPE_OPTIONS[type] || []).forEach(opt => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tt-subtype-btn';
+        btn.textContent = opt.label;
+        btn.onclick = () => submitQuickTag(opt.value);
+        grid.appendChild(btn);
+    });
+
+    document.getElementById('qt-note').value = '';
+    document.getElementById('modal-quicktag').style.display = 'flex';
+}
+
+function populateQuickTagPlayers() {
+    const side = document.getElementById('qt-team').value;
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    const sel = document.getElementById('qt-player');
+    sel.innerHTML = '';
+    team.players.forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p.nomor;
+        opt.textContent = `#${p.nomor} ${p.nama} (${p.posisi})`;
+        sel.appendChild(opt);
+    });
+    if (trackerState.selectedPlayer?.team === side) {
+        sel.value = trackerState.selectedPlayer.nomor;
+    }
+}
+
+function submitQuickTag(subtype) {
+    const side = document.getElementById('qt-team').value;
+    const nomor = document.getElementById('qt-player').value;
+    const note = document.getElementById('qt-note').value.trim();
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    const player = team.players.find(p => p.nomor === nomor);
+
+    if (currentQuickTagType === 'GOAL') {
+        if (side === 'A') trackerState.scoreA++;
+        else trackerState.scoreB++;
+    }
+
+    const evType = (currentQuickTagType === 'FOUL' && subtype === 'Line') ? 'LINE' : currentQuickTagType;
+    addTimelineEvent({
+        type: evType,
+        subtype,
+        team: side,
+        nomor,
+        playerName: player ? player.nama : `#${nomor}`,
+        note
+    });
+
+    closeModal('modal-quicktag');
+    renderNavbar();
+}
+
+function logQuickLineViolation() {
+    const sel = trackerState.selectedPlayer || {
+        team: 'A',
+        nomor: trackerState.teamA.players[0]?.nomor || '1'
+    };
+    const team = sel.team === 'A' ? trackerState.teamA : trackerState.teamB;
+    const player = team.players.find(p => p.nomor === sel.nomor);
+
+    addTimelineEvent({
+        type: 'LINE',
+        subtype: 'Line Violation (6m)',
+        team: sel.team,
+        nomor: sel.nomor,
+        playerName: player ? player.nama : `#${sel.nomor}`,
+        note: ''
+    });
+    showToast(`🚫 Line Violation dicatat untuk ${team.name} #${sel.nomor}`);
+}
+
+function openSetPlayModal() {
+    const sel = document.getElementById('sp-team');
+    sel.options[0].text = trackerState.teamA.name;
+    sel.options[1].text = trackerState.teamB.name;
+    if (trackerState.selectedPlayer) sel.value = trackerState.selectedPlayer.team;
+    document.getElementById('sp-custom').value = '';
+    document.getElementById('modal-setplay').style.display = 'flex';
+}
+
+function logSetPlay(playName) {
+    const side = document.getElementById('sp-team').value;
+    addTimelineEvent({
+        type: 'SETPLAY',
+        subtype: playName,
+        team: side,
+        nomor: '-',
+        playerName: side === 'A' ? trackerState.teamA.name : trackerState.teamB.name,
+        note: ''
+    });
+    closeModal('modal-setplay');
+    showToast(`📋 Set-Play "${playName}" dicatat`);
+}
+
+// ============================================================
+// SUBSTITUTION LOGIC (Works even when Off-Camera)
+// ============================================================
+function openSubModal() {
+    const sel = document.getElementById('sub-team');
+    sel.options[0].text = trackerState.teamA.name;
+    sel.options[1].text = trackerState.teamB.name;
+    if (trackerState.selectedPlayer) sel.value = trackerState.selectedPlayer.team;
+    populateSubDropdowns();
+    document.getElementById('modal-sub').style.display = 'flex';
+}
+
+function openSubModalForPlayer(side, nomor) {
+    document.getElementById('sub-team').options[0].text = trackerState.teamA.name;
+    document.getElementById('sub-team').options[1].text = trackerState.teamB.name;
+    document.getElementById('sub-team').value = side;
+    populateSubDropdowns();
+
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    if (team.playerState[nomor] === 'court') {
+        document.getElementById('sub-out').value = nomor;
+    } else {
+        document.getElementById('sub-in').value = nomor;
+    }
+    document.getElementById('modal-sub').style.display = 'flex';
+}
+
+function populateSubDropdowns() {
+    const side = document.getElementById('sub-team').value;
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    const outSel = document.getElementById('sub-out');
+    const inSel = document.getElementById('sub-in');
+    outSel.innerHTML = '';
+    inSel.innerHTML = '';
+
+    team.players.forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p.nomor;
+        const off = trackerState.tokenPositions[`${side}_${p.nomor}`]?.offFrame ? ' [Off-Cam]' : '';
+        opt.textContent = `#${p.nomor} ${p.nama} (${p.posisi})${off}`;
+        if (team.playerState[p.nomor] === 'court') outSel.appendChild(opt);
+        else inSel.appendChild(opt);
+    });
+}
+
+function confirmSubstitution() {
+    const side = document.getElementById('sub-team').value;
+    const outNo = document.getElementById('sub-out').value;
+    const inNo = document.getElementById('sub-in').value;
+    if (!outNo || !inNo) {
+        showToast('Pilih pemain keluar dan pemain masuk');
+        return;
+    }
+
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    team.playerState[outNo] = 'bench';
+    team.playerState[inNo] = 'court';
+
+    // Inherit court coordinates if outgoing player had a position
+    const outKey = `${side}_${outNo}`;
+    const inKey = `${side}_${inNo}`;
+    const prevPos = trackerState.tokenPositions[outKey] || { x: 150, y: side === 'A' ? 340 : 220, offFrame: false };
+    trackerState.tokenPositions[inKey] = { x: prevPos.x, y: prevPos.y, offFrame: false };
+
+    const outP = team.players.find(p => p.nomor === outNo);
+    const inP = team.players.find(p => p.nomor === inNo);
+    const timeStr = getCurrentClockString();
+
+    trackerState.lastSubText = `${team.name}: #${outNo} (${outP?.nama || ''}) ➔ #${inNo} (${inP?.nama || ''}) @ ${timeStr}`;
+
+    addTimelineEvent({
+        type: 'SUB',
+        subtype: `#${outNo} ➔ #${inNo}`,
+        team: side,
+        nomor: inNo,
+        playerName: `${outP?.nama || '#' + outNo} ➔ ${inP?.nama || '#' + inNo}`,
+        note: ''
+    });
+
+    closeModal('modal-sub');
+    renderRosters();
+    renderCourtTokens();
+    renderOffFrameTray();
+    showToast(`🔄 Substitusi ${team.name}: #${outNo} keluar, #${inNo} masuk`);
+}
+
+// ============================================================
+// EVENT TIMELINE BAR
+// ============================================================
+function addTimelineEvent({ type, subtype, team, nomor, playerName, note }) {
+    const video = document.getElementById('tactical-video');
+    const isVideo = trackerState.mode === 'video' && video?.src;
+    const videoTime = isVideo ? Number((video.currentTime || 0).toFixed(2)) : null;
+
+    trackerState.events.push({
+        id: `ev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type,
+        subtype,
+        team,
+        nomor,
+        playerName,
+        matchClock: getCurrentClockString(),
+        timeSec: trackerState.elapsedSeconds,
+        period: trackerState.currentPeriod,
+        videoTime,
+        note: note || ''
+    });
+
+    renderTimeline();
+}
+
+function setTimelineFilter(filter) {
+    trackerState.timelineFilter = filter;
+    document.querySelectorAll('.tt-filter-chip').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.filter === filter);
+    });
+    renderTimeline();
+}
+
+function renderTimeline() {
+    const container = document.getElementById('timeline-scroll');
+    const filtered = trackerState.timelineFilter === 'ALL'
+        ? trackerState.events
+        : trackerState.events.filter(ev => ev.type === trackerState.timelineFilter);
+
+    document.getElementById('timeline-count').textContent = `${filtered.length} kejadian`;
+
+    if (!filtered.length) {
+        container.innerHTML = '<div class="tt-timeline-empty">Belum ada kejadian tercatat untuk filter ini.</div>';
+        return;
+    }
+
+    const icons = { GOAL: '⚽', MISS: '❌', FOUL: '⚠️', LINE: '🚫', SUB: '🔄', SETPLAY: '📋' };
+    container.innerHTML = '';
+
+    // Show chronological order (newest scrolled to end)
+    filtered.forEach(ev => {
+        const teamName = ev.team === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
+        const pill = document.createElement('div');
+        pill.className = `tt-event-pill type-${ev.type}`;
+        pill.title = ev.videoTime != null
+            ? `Klik untuk melompat ke video ${formatSeconds(ev.videoTime)}`
+            : `${teamName} — ${ev.subtype || ev.type}`;
+
+        pill.onclick = () => {
+            if (trackerState.mode === 'video' && ev.videoTime != null) {
+                const video = document.getElementById('tactical-video');
+                if (video?.src) {
+                    video.currentTime = ev.videoTime;
+                    interpolateTokensAtTime(ev.videoTime);
+                }
+            }
+        };
+
+        const displayTime = ev.videoTime != null ? formatSeconds(ev.videoTime) : ev.matchClock;
+        const playerStr = ev.nomor && ev.nomor !== '-' ? `#${ev.nomor}` : '';
+        pill.innerHTML = `
+            <span class="tt-ev-time">${displayTime}</span>
+            <span>${icons[ev.type] || '•'}</span>
+            <strong>${escapeHtml(teamName)}</strong>
+            <span>${escapeHtml(playerStr)} ${escapeHtml(ev.subtype || ev.type)}</span>
+            <button type="button" class="tt-ev-del" title="Hapus kejadian" onclick="event.stopPropagation(); deleteTimelineEvent('${ev.id}')">&times;</button>
+        `;
+        container.appendChild(pill);
+    });
+
+    container.scrollLeft = container.scrollWidth;
+}
+
+function deleteTimelineEvent(id) {
+    const idx = trackerState.events.findIndex(e => e.id === id);
+    if (idx === -1) return;
+    const ev = trackerState.events[idx];
+    if (ev.type === 'GOAL') {
+        if (ev.team === 'A' && trackerState.scoreA > 0) trackerState.scoreA--;
+        if (ev.team === 'B' && trackerState.scoreB > 0) trackerState.scoreB--;
+    }
+    trackerState.events.splice(idx, 1);
+    renderNavbar();
+    renderTimeline();
+}
+
+// ============================================================
+// MATCH & ROSTER SETUP MODAL
+// ============================================================
+function openMatchSetupModal() {
+    document.getElementById('setup-match-title').value = trackerState.matchTitle;
+    document.getElementById('setup-duration').value = trackerState.durationMinutes;
+    document.getElementById('setup-teamA-name').value = trackerState.teamA.name;
+    document.getElementById('setup-teamA-color').value = trackerState.teamA.color;
+    document.getElementById('setup-teamB-name').value = trackerState.teamB.name;
+    document.getElementById('setup-teamB-color').value = trackerState.teamB.color;
+
+    document.getElementById('setup-teamA-roster').value = rosterToText(trackerState.teamA.players);
+    document.getElementById('setup-teamB-roster').value = rosterToText(trackerState.teamB.players);
+
+    // Populate matchHistory dropdown
+    const histSel = document.getElementById('saved-history-select');
+    histSel.innerHTML = '<option value="">-- Pilih dari Riwayat Pertandingan --</option>';
+    const hist = JSON.parse(localStorage.getItem('matchHistory') || '[]');
+    hist.forEach((m, idx) => {
+        const opt = document.createElement('option');
+        opt.value = String(idx);
+        opt.textContent = `${m.teamA?.name || 'Tim A'} vs ${m.teamB?.name || 'Tim B'} (${m.scoreA ?? 0}-${m.scoreB ?? 0})`;
+        histSel.appendChild(opt);
+    });
+
+    document.getElementById('modal-setup').style.display = 'flex';
+}
+
+function rosterToText(players) {
+    return players.map(p => `${p.nomor}, ${p.nama}, ${p.posisi}`).join('\n');
+}
+
+function parseRosterText(text, fallbackTeam) {
+    const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+    const players = [];
+    const seen = new Set();
+    lines.slice(0, 14).forEach((line, idx) => {
+        const parts = line.split(',').map(s => s.trim());
+        let nomor = parts[0] || String(idx + 1);
+        if (seen.has(nomor)) nomor = String(idx + 1);
+        seen.add(nomor);
+        players.push({
+            nomor,
+            nama: parts[1] || `#${nomor}`,
+            posisi: parts[2] || DEFAULT_POSITIONS_CYCLE[idx % 14]
+        });
+    });
+    return players.length ? players : fallbackTeam.players;
+}
+
+function applyMatchSetup() {
+    trackerState.matchTitle = document.getElementById('setup-match-title').value.trim() || 'Pertandingan';
+    trackerState.durationMinutes = Number(document.getElementById('setup-duration').value) || 30;
+
+    trackerState.teamA.name = document.getElementById('setup-teamA-name').value.trim() || 'Tim A';
+    trackerState.teamA.color = document.getElementById('setup-teamA-color').value || '#14B8A6';
+    trackerState.teamA.players = parseRosterText(document.getElementById('setup-teamA-roster').value, trackerState.teamA);
+    trackerState.teamA = normalizeTeamData(trackerState.teamA, 'Tim A', '#14B8A6');
+
+    trackerState.teamB.name = document.getElementById('setup-teamB-name').value.trim() || 'Tim B';
+    trackerState.teamB.color = document.getElementById('setup-teamB-color').value || '#F59E0B';
+    trackerState.teamB.players = parseRosterText(document.getElementById('setup-teamB-roster').value, trackerState.teamB);
+    trackerState.teamB = normalizeTeamData(trackerState.teamB, 'Tim B', '#F59E0B');
+
+    initDefaultTokenPositions(true);
+    closeModal('modal-setup');
+    renderAll();
+    showToast('Data pertandingan & roster diperbarui');
+}
+
+function loadFromActiveMatchData() {
+    const raw = localStorage.getItem('matchData');
+    if (!raw) {
+        showToast('Tidak ada pertandingan aktif di AWIM');
+        return;
+    }
+    applyAwimMatchData(JSON.parse(raw));
+    initDefaultTokenPositions(true);
+    closeModal('modal-setup');
+    renderAll();
+    showToast('Data pertandingan aktif berhasil dimuat');
+}
+
+function loadFromHistoryIndex(idxStr) {
+    if (idxStr === '') return;
+    const hist = JSON.parse(localStorage.getItem('matchHistory') || '[]');
+    const item = hist[Number(idxStr)];
+    if (!item) return;
+    applyAwimMatchData(item);
+    initDefaultTokenPositions(true);
+    closeModal('modal-setup');
+    renderAll();
+    showToast('Riwayat pertandingan dimuat');
+}
+
+function resetToNeutralPlaceholders() {
+    trackerState.matchTitle = 'Pertandingan';
+    trackerState.scoreA = 0;
+    trackerState.scoreB = 0;
+    trackerState.currentPeriod = 1;
+    trackerState.elapsedSeconds = 0;
+    trackerState.teamA = createNeutralTeam('A', 'Tim A', '#14B8A6');
+    trackerState.teamB = createNeutralTeam('B', 'Tim B', '#F59E0B');
+    trackerState.events = [];
+    trackerState.keyframes = [];
+    trackerState.customArrows = [];
+    initDefaultTokenPositions(true);
+    closeModal('modal-setup');
+    renderAll();
+    showToast('Direset ke placeholder netral');
+}
+
+// ============================================================
+// SAVE TRACKER STATE
+// ============================================================
+function saveTrackerState() {
+    localStorage.setItem(STORAGE_TRACKER_KEY, JSON.stringify(trackerState));
+
+    // Sync back to active matchData if present
+    const rawMatch = localStorage.getItem('matchData');
+    if (rawMatch) {
+        try {
+            const mData = JSON.parse(rawMatch);
+            mData.scoreA = trackerState.scoreA;
+            mData.scoreB = trackerState.scoreB;
+            mData.currentPeriod = trackerState.currentPeriod;
+            mData.teamA.playerState = { ...trackerState.teamA.playerState };
+            mData.teamB.playerState = { ...trackerState.teamB.playerState };
+            localStorage.setItem('matchData', JSON.stringify(mData));
+        } catch (err) {
+            console.warn('Sync matchData gagal:', err);
+        }
+    }
+
+    showToast('💾 Tactical Tracker berhasil disimpan!');
+}
+
+// ============================================================
+// HELPERS
+// ============================================================
+function closeModal(id) {
+    document.getElementById(id).style.display = 'none';
+}
+
+function getCurrentClockString() {
+    if (trackerState.mode === 'video') {
+        const v = document.getElementById('tactical-video');
+        return formatSeconds(v?.currentTime || 0);
+    }
+    return formatSeconds(trackerState.elapsedSeconds);
+}
+
+function formatSeconds(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function parseClockToSec(str) {
+    if (!str || typeof str !== 'string' || !str.includes(':')) return 0;
+    const [m, s] = str.split(':').map(Number);
+    return (m || 0) * 60 + (s || 0);
+}
+
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function showToast(msg) {
+    const el = document.getElementById('tt-toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => el.classList.remove('show'), 2600);
+}
