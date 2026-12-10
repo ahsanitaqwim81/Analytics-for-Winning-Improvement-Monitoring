@@ -1727,8 +1727,6 @@ async function toggleAutoTrack() {
         stopTrackingLoop();
         updateAIStatus('AI: Nonaktif', '');
         document.getElementById('ai-tracks-layer').innerHTML = '';
-        const ghostLayer = document.getElementById('court-ai-ghosts-layer');
-        if (ghostLayer) ghostLayer.innerHTML = '';
     }
     renderCalibrationCanvas();
 }
@@ -1766,6 +1764,19 @@ function stopTrackingLoop() {
     }
 }
 
+function isPointInPolygon(u, v, poly) {
+    if (!Array.isArray(poly) || poly.length < 3) return true;
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const xi = poly[i].u, yi = poly[i].v;
+        const xj = poly[j].u, yj = poly[j].v;
+        const intersect = ((yi > v) !== (yj > v)) &&
+            (u < ((xj - xi) * (v - yi)) / ((yj - yi) || 1e-9) + xi);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
 async function runDetectionFrame(forceRun = false) {
     if (!cocoModel || isDetecting) return;
     const video = document.getElementById('tactical-video');
@@ -1781,10 +1792,13 @@ async function runDetectionFrame(forceRun = false) {
         offscreenCanvas.height = targetH;
         offscreenCtx.drawImage(video, 0, 0, targetW, targetH);
 
-        const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.42);
+        const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.45);
         const persons = predictions.filter(p => p.class === 'person');
 
-        const detections = persons.map(p => {
+        const hasCourtROI = calibrationPoints.length === 4;
+        const detections = [];
+
+        persons.forEach(p => {
             const [bx, by, bw, bh] = p.bbox;
             const bbox = {
                 x: bx / targetW,
@@ -1792,15 +1806,29 @@ async function runDetectionFrame(forceRun = false) {
                 w: bw / targetW,
                 h: bh / targetH
             };
+
+            // Filter out abnormally large near-camera foreground occluders & tiny noise
+            const area = bbox.w * bbox.h;
+            if (bbox.h > 0.58 || area > 0.22 || bbox.h < 0.04 || bbox.w < 0.015) {
+                return;
+            }
+
+            // Strict 4-point calibrated court ROI check using bottom-center foot point
+            const footU = bbox.x + bbox.w / 2;
+            const footV = bbox.y + bbox.h;
+            if (hasCourtROI && !isPointInPolygon(footU, footV, calibrationPoints)) {
+                return;
+            }
+
             const rgb = sampleUpperTorsoColor(offscreenCtx, bx, by, bw, bh, targetW, targetH);
             const suggestedTeam = suggestTeamByColor(rgb);
-            return {
+            detections.push({
                 bbox,
                 cx: bbox.x + bbox.w / 2,
                 cy: bbox.y + bbox.h / 2,
                 rgb,
                 suggestedTeam
-            };
+            });
         });
 
         updateTracksWithIoUAndCentroid(detections);
@@ -1811,7 +1839,8 @@ async function runDetectionFrame(forceRun = false) {
             if (dt > 0) measuredFps = (0.7 * measuredFps + 0.3 * (1 / dt));
         }
         lastDetectionTimestamp = now;
-        updateAIStatus(`AI: ${measuredFps.toFixed(1)} FPS (${activeTracks.length} org)`, 'active');
+        const confirmedCount = activeTracks.filter(tr => tr.hits >= 3).length;
+        updateAIStatus(`AI: ${measuredFps.toFixed(1)} FPS (${confirmedCount} pemain)`, 'active');
     } catch (err) {
         console.warn('Deteksi frame dilewati:', err);
     } finally {
@@ -1820,10 +1849,11 @@ async function runDetectionFrame(forceRun = false) {
 }
 
 function sampleUpperTorsoColor(ctx, bx, by, bw, bh, maxW, maxH) {
-    const sx = Math.max(0, Math.floor(bx + bw * 0.25));
-    const sy = Math.max(0, Math.floor(by + bh * 0.16));
-    const sw = Math.max(2, Math.min(maxW - sx, Math.floor(bw * 0.5)));
-    const sh = Math.max(2, Math.min(maxH - sy, Math.floor(bh * 0.28)));
+    // Strictly crop central upper torso (exclude head, legs, and court floor margins)
+    const sx = Math.max(0, Math.floor(bx + bw * 0.28));
+    const sy = Math.max(0, Math.floor(by + bh * 0.22));
+    const sw = Math.max(2, Math.min(maxW - sx, Math.floor(bw * 0.44)));
+    const sh = Math.max(2, Math.min(maxH - sy, Math.floor(bh * 0.26)));
     try {
         const data = ctx.getImageData(sx, sy, sw, sh).data;
         let r = 0, g = 0, b = 0, count = 0;
@@ -1851,6 +1881,9 @@ function suggestTeamByColor(rgb) {
     const cB = hexToRgb(trackerState.teamB.color);
     const distA = Math.hypot(rgb.r - cA.r, rgb.g - cA.g, rgb.b - cA.b);
     const distB = Math.hypot(rgb.r - cB.r, rgb.g - cB.g, rgb.b - cB.b);
+    const minDist = Math.min(distA, distB);
+    // If clothing color does not match either team (e.g. referee or bystander), mark neutral/unassigned
+    if (minDist > 115) return null;
     return distA <= distB ? 'A' : 'B';
 }
 
@@ -1892,12 +1925,13 @@ function updateTracksWithIoUAndCentroid(detections) {
             tr.rgb = det.rgb;
             tr.suggestedTeam = det.suggestedTeam;
             tr.missedFrames = 0;
+            tr.hits = (tr.hits || 1) + 1;
         } else {
             tr.missedFrames++;
         }
     });
 
-    // Spawn new tracks for unmatched detections
+    // Spawn new tracks for unmatched detections (require hits >= 3 to confirm)
     detections.forEach((det, idx) => {
         if (usedDet.has(idx)) return;
         activeTracks.push({
@@ -1908,7 +1942,8 @@ function updateTracksWithIoUAndCentroid(detections) {
             cy: det.cy,
             rgb: det.rgb,
             suggestedTeam: det.suggestedTeam,
-            missedFrames: 0
+            missedFrames: 0,
+            hits: 1
         });
     });
 
@@ -1927,10 +1962,14 @@ function updateTracksWithIoUAndCentroid(detections) {
         }
     });
 
-    // Prune unbound stale tracks quickly, keep bound tracks slightly longer
+    // Clean up stale/expired tracks & orphaned bindings so leftover markers never pile up
     activeTracks = activeTracks.filter(tr => {
         const isBound = Boolean(trackBindings[tr.trackId]);
-        return tr.missedFrames < (isBound ? 22 : 6);
+        const keep = tr.missedFrames < (isBound ? 14 : 4);
+        if (!keep && isBound) {
+            delete trackBindings[tr.trackId];
+        }
+        return keep;
     });
 
     if (offFrameChanged) {
@@ -1981,7 +2020,6 @@ function smoothAndRenderTracks() {
     });
 
     renderTrackBoxesDOM();
-    renderUnboundCourtGhosts();
 
     if (needFullTokenRebuild) {
         renderCourtTokens();
@@ -2005,53 +2043,6 @@ function smoothAndRenderTracks() {
     }
 }
 
-function renderUnboundCourtGhosts() {
-    const layer = document.getElementById('court-ai-ghosts-layer');
-    if (!layer) return;
-    if (!autoTrackEnabled || trackerState.mode !== 'video') {
-        layer.innerHTML = '';
-        return;
-    }
-
-    layer.innerHTML = '';
-    activeTracks.forEach(tr => {
-        if (tr.missedFrames > 3 || trackBindings[tr.trackId]) return;
-        const footU = tr.smoothBbox.x + tr.smoothBbox.w / 2;
-        const footV = tr.smoothBbox.y + tr.smoothBbox.h;
-        const courtPt = projectToCourtCoords(footU, footV);
-        if (!courtPt) return;
-
-        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        g.setAttribute('class', 'tt-ai-ghost-group');
-        g.setAttribute('transform', `translate(${courtPt.x.toFixed(1)}, ${courtPt.y.toFixed(1)})`);
-        g.onclick = () => openTrackBindModal(tr.trackId);
-
-        const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        c.setAttribute('r', '9');
-        c.setAttribute('fill', 'rgba(56, 189, 248, 0.25)');
-        c.setAttribute('stroke', '#38BDF8');
-        c.setAttribute('stroke-width', '1.4');
-        c.setAttribute('stroke-dasharray', '3,2');
-
-        const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        t.setAttribute('text-anchor', 'middle');
-        t.setAttribute('dominant-baseline', 'central');
-        t.setAttribute('fill', '#E0F2FE');
-        t.setAttribute('font-family', 'Barlow Condensed, sans-serif');
-        t.setAttribute('font-size', '8.5');
-        t.setAttribute('font-weight', '700');
-        t.textContent = tr.trackId;
-
-        const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-        title.textContent = `Deteksi AI ${tr.trackId} — Klik untuk tautkan ke pemain`;
-
-        g.appendChild(title);
-        g.appendChild(c);
-        g.appendChild(t);
-        layer.appendChild(g);
-    });
-}
-
 function renderTrackBoxesDOM() {
     const layer = document.getElementById('ai-tracks-layer');
     if (!layer || !autoTrackEnabled || trackerState.mode !== 'video') {
@@ -2063,7 +2054,7 @@ function renderTrackBoxesDOM() {
     layer.innerHTML = '';
 
     activeTracks.forEach(tr => {
-        if (tr.missedFrames > 3) return;
+        if (tr.missedFrames > 3 || (tr.hits || 0) < 3) return;
         const b = tr.smoothBbox;
         const bound = trackBindings[tr.trackId];
 
@@ -2091,8 +2082,12 @@ function renderTrackBoxesDOM() {
         if (bound) {
             const tName = bound.team === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
             pill.textContent = `${tName} #${bound.nomor}`;
+        } else if (tr.suggestedTeam === 'A') {
+            pill.textContent = `${tr.trackId} (${trackerState.teamA.name}?)`;
+        } else if (tr.suggestedTeam === 'B') {
+            pill.textContent = `${tr.trackId} (${trackerState.teamB.name}?)`;
         } else {
-            pill.textContent = `${tr.trackId} (${tr.suggestedTeam === 'A' ? trackerState.teamA.name : trackerState.teamB.name}?)`;
+            pill.textContent = `${tr.trackId} (Netral)`;
         }
 
         const foot = document.createElement('div');
@@ -2118,7 +2113,11 @@ function openTrackBindModal(trackId) {
 
     const infoEl = document.getElementById('bind-track-info');
     const rgbStr = tr?.rgb ? `rgb(${tr.rgb.r},${tr.rgb.g},${tr.rgb.b})` : '#64748B';
-    const sugName = tr?.suggestedTeam === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
+    const sugName = tr?.suggestedTeam === 'A'
+        ? trackerState.teamA.name
+        : tr?.suggestedTeam === 'B'
+            ? trackerState.teamB.name
+            : 'Netral / Tidak Dikenali';
     infoEl.innerHTML = `
         <span>Track ID: <strong>${escapeHtml(trackId)}</strong> | Dugaan Tim: <strong>${escapeHtml(sugName)}</strong></span>
         <span style="display:inline-flex;align-items:center;gap:5px;">
@@ -2205,7 +2204,6 @@ function assignTrackToPlayer(trackId, side, nomor) {
 
     selectPlayer(side, nomor);
     renderTrackBoxesDOM();
-    renderUnboundCourtGhosts();
     renderOffFrameTray();
     const teamName = side === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
     showToast(`🤖 ${trackId} ditautkan ke ${teamName} #${nomor}`);
