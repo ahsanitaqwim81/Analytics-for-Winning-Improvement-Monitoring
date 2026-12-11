@@ -471,6 +471,10 @@ function bindCourtPointerEvents() {
 
     window.addEventListener('pointerup', (e) => {
         if (!dragContext) return;
+        const dragKey = `${dragContext.side}_${dragContext.nomor}`;
+        // Keep manual position for a few seconds before AI may re-assign/follow this player
+        manualLockUntil[dragKey] = performance.now() + MANUAL_DRAG_LOCK_MS;
+        delete tokenTargets[dragKey];
         const tray = document.getElementById('offframe-tray').getBoundingClientRect();
         if (e.clientY >= tray.top && e.clientX >= tray.left && e.clientX <= tray.right) {
             const key = `${dragContext.side}_${dragContext.nomor}`;
@@ -513,6 +517,11 @@ function onTokenPointerDown(e, side, nomor) {
     e.stopPropagation();
     selectPlayer(side, nomor);
     dragContext = { side, nomor };
+    // Manual drag overrides AI: drop auto-assignment and lock this player while dragging
+    const key = `${side}_${nomor}`;
+    releaseBindingsForPlayer(side, nomor, true);
+    delete tokenTargets[key];
+    manualLockUntil[key] = Number.POSITIVE_INFINITY;
 }
 
 function clientToSvgCoords(svg, clientX, clientY) {
@@ -577,6 +586,10 @@ function toggleSelectedOffFrame() {
 }
 
 function resetCourtFormation() {
+    // Drop auto-assignments so tokens return to formation and get re-assigned cleanly
+    releaseAllAutoBindings();
+    tokenTargets = {};
+    manualLockUntil = {};
     initDefaultTokenPositions(true);
     trackerState.customArrows = [];
     renderCourtTokens();
@@ -1061,6 +1074,10 @@ function confirmSubstitution() {
     team.playerState[outNo] = 'bench';
     team.playerState[inNo] = 'court';
 
+    // Release any AI track binding of the outgoing player (incoming player will be auto-assigned)
+    releaseBindingsForPlayer(side, outNo, false);
+    delete manualLockUntil[`${side}_${outNo}`];
+
     // Inherit court coordinates if outgoing player had a position
     const outKey = `${side}_${outNo}`;
     const inKey = `${side}_${inNo}`;
@@ -1426,8 +1443,17 @@ let animFrameId = null;
 
 let nextTrackSeq = 1;
 let activeTracks = []; // [{ trackId, bbox, smoothBbox, cx, cy, dominantRgb, suggestedTeam, missedFrames }]
-let trackBindings = {}; // { [trackId]: { team: 'A'|'B', nomor: '...' } }
+let trackBindings = {}; // { [trackId]: { team: 'A'|'B', nomor: '...', manual: bool, auto: bool } }
 let activeBindTrackId = null;
+
+// Auto-assign + continuous court render state
+const AUTO_RELEASE_MISSED_FRAMES = 8;   // ~0.7s at ~12 FPS: release auto-assignment, keep last position
+const MANUAL_DRAG_LOCK_MS = 4000;       // After manual drag, block auto-follow/auto-assign for this player
+const COURT_LERP_PER_60FPS = 0.22;      // Token glide factor per 60fps frame (frame-rate independent)
+const NEUTRAL_COLOR_OUTLIER_DIST = 120; // RGB distance beyond which a person is treated as neutral (referee etc.)
+let tokenTargets = {};      // { 'A_7': { x, y } } target court coords; tokens lerp toward these
+let manualLockUntil = {};   // { 'A_7': perfMs } manual drag override lock
+let lastCourtRenderTs = 0;
 let lastAutoKeyframeTime = -10;
 let lastDetectionTimestamp = 0;
 let measuredFps = 0;
@@ -1693,7 +1719,231 @@ function toggleAutoFollow() {
         btn.classList.toggle('active', autoFollowEnabled);
         btn.textContent = autoFollowEnabled ? '🎯 Auto-Follow: ON' : '🎯 Auto-Follow: OFF';
     }
-    showToast(autoFollowEnabled ? '🎯 Auto-Follow aktif: Token mengikuti pemain' : '🎯 Auto-Follow nonaktif: Mode posisi manual');
+    if (!autoFollowEnabled) {
+        releaseAllAutoBindings();
+        tokenTargets = {};
+    } else if (autoTrackEnabled) {
+        autoAssignTracksToRoster();
+    }
+    renderTrackBoxesDOM();
+    showToast(autoFollowEnabled ? '🎯 Auto-Follow aktif: Token otomatis mengikuti pemain' : '🎯 Auto-Follow nonaktif: Mode posisi manual');
+}
+
+// ============================================================
+// AUTO-ASSIGN: TRACK -> ROSTER TOKEN (NO EXTRA TOKENS SPAWNED)
+// ============================================================
+function playerKey(team, nomor) {
+    return `${team}_${nomor}`;
+}
+
+function isPlayerManuallyLocked(key) {
+    return (manualLockUntil[key] || 0) > performance.now();
+}
+
+function getTrackFootCourtPoint(tr, useSmooth = true) {
+    const b = useSmooth && tr.smoothBbox ? tr.smoothBbox : tr.bbox;
+    const footU = b.x + b.w / 2; // bottom-center foot point
+    const footV = b.y + b.h;
+    return projectToCourtCoords(footU, footV);
+}
+
+function releaseBindingsForPlayer(team, nomor, onlyAuto = false) {
+    Object.keys(trackBindings).forEach(tid => {
+        const b = trackBindings[tid];
+        if (b.team === team && b.nomor === nomor && (!onlyAuto || !b.manual)) {
+            delete trackBindings[tid];
+        }
+    });
+    delete tokenTargets[playerKey(team, nomor)];
+}
+
+function releaseAllAutoBindings() {
+    Object.keys(trackBindings).forEach(tid => {
+        const b = trackBindings[tid];
+        if (!b.manual) {
+            delete tokenTargets[playerKey(b.team, b.nomor)];
+            delete trackBindings[tid];
+        }
+    });
+}
+
+function colorDist(a, b) {
+    return Math.hypot(a.r - b.r, a.g - b.g, a.b - b.b);
+}
+
+// Split confirmed tracks into 2 jersey-color clusters and map clusters to Team A / Team B.
+// Sets tr.autoTeam = 'A' | 'B' | null (neutral outlier, e.g. referee). Returns true if clustering ran.
+function classifyTracksByJerseyClusters(tracks) {
+    tracks.forEach(tr => { tr.autoTeam = undefined; });
+    const samples = tracks.filter(tr => tr.rgb);
+    if (samples.length < 4) return false;
+
+    const lum = c => 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    const sorted = [...samples].sort((a, b) => lum(a.rgb) - lum(b.rgb));
+    let centers = [{ ...sorted[0].rgb }, { ...sorted[sorted.length - 1].rgb }];
+    if (colorDist(centers[0], centers[1]) < 25) return false; // no meaningful color split
+
+    let labels = new Array(samples.length).fill(0);
+    for (let iter = 0; iter < 6; iter++) {
+        labels = samples.map(tr => (colorDist(tr.rgb, centers[0]) <= colorDist(tr.rgb, centers[1]) ? 0 : 1));
+        [0, 1].forEach(k => {
+            const members = samples.filter((_, i) => labels[i] === k);
+            if (!members.length) return;
+            centers[k] = {
+                r: members.reduce((s, m) => s + m.rgb.r, 0) / members.length,
+                g: members.reduce((s, m) => s + m.rgb.g, 0) / members.length,
+                b: members.reduce((s, m) => s + m.rgb.b, 0) / members.length
+            };
+        });
+    }
+
+    // Decide cluster->team mapping: prefer votes from existing bindings, else configured jersey colors
+    let voteStraight = 0; // cluster0=A, cluster1=B
+    let voteSwapped = 0;  // cluster0=B, cluster1=A
+    samples.forEach((tr, i) => {
+        const b = trackBindings[tr.trackId];
+        if (!b) return;
+        const weight = b.manual ? 3 : 1;
+        if ((labels[i] === 0 && b.team === 'A') || (labels[i] === 1 && b.team === 'B')) voteStraight += weight;
+        else voteSwapped += weight;
+    });
+
+    let straight;
+    if (voteStraight !== voteSwapped) {
+        straight = voteStraight > voteSwapped;
+    } else {
+        const cA = hexToRgb(trackerState.teamA.color);
+        const cB = hexToRgb(trackerState.teamB.color);
+        straight = (colorDist(centers[0], cA) + colorDist(centers[1], cB)) <=
+                   (colorDist(centers[0], cB) + colorDist(centers[1], cA));
+    }
+
+    samples.forEach((tr, i) => {
+        const k = labels[i];
+        if (colorDist(tr.rgb, centers[k]) > NEUTRAL_COLOR_OUTLIER_DIST) {
+            tr.autoTeam = null; // neutral / referee / bystander
+            return;
+        }
+        tr.autoTeam = straight ? (k === 0 ? 'A' : 'B') : (k === 0 ? 'B' : 'A');
+    });
+    return true;
+}
+
+function autoAssignTracksToRoster() {
+    if (!autoTrackEnabled || !autoFollowEnabled) return false;
+
+    // 1. Purge bindings whose player is no longer on court (e.g. after SUB)
+    Object.keys(trackBindings).forEach(tid => {
+        const b = trackBindings[tid];
+        const team = b.team === 'A' ? trackerState.teamA : trackerState.teamB;
+        if (team.playerState[b.nomor] !== 'court') {
+            delete tokenTargets[playerKey(b.team, b.nomor)];
+            delete trackBindings[tid];
+        }
+    });
+
+    // 2. Confirmed, currently visible tracks (already filtered by court ROI & size during detection)
+    const confirmed = activeTracks.filter(tr => (tr.hits || 0) >= 3 && tr.missedFrames === 0);
+    const clustered = classifyTracksByJerseyClusters(confirmed);
+    const candidates = confirmed.filter(tr => !trackBindings[tr.trackId]);
+    if (!candidates.length) return false;
+
+    // 3. Free on-court roster tokens (#1-#7 per team) not bound and not manually locked
+    const boundKeys = new Set(Object.values(trackBindings).map(b => playerKey(b.team, b.nomor)));
+    const freeTokens = [];
+    ['A', 'B'].forEach(side => {
+        const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+        team.players
+            .filter(p => team.playerState[p.nomor] === 'court')
+            .slice(0, 7)
+            .forEach(p => {
+                const key = playerKey(side, p.nomor);
+                if (boundKeys.has(key) || isPlayerManuallyLocked(key)) return;
+                const pos = trackerState.tokenPositions[key];
+                if (!pos) return;
+                freeTokens.push({ side, nomor: p.nomor, key, x: pos.x, y: pos.y });
+            });
+    });
+    if (!freeTokens.length) return false;
+
+    // 4. Build candidate pairs (team-matched), then greedy global nearest matching
+    const pairs = [];
+    candidates.forEach(tr => {
+        const pt = getTrackFootCourtPoint(tr, false);
+        if (!pt) return;
+        let allowedTeams;
+        if (clustered) {
+            if (tr.autoTeam === null) return; // neutral (referee/bystander): never forced into a team
+            allowedTeams = [tr.autoTeam];
+        } else if (tr.suggestedTeam === 'A' || tr.suggestedTeam === 'B') {
+            allowedTeams = [tr.suggestedTeam];
+        } else {
+            allowedTeams = ['A', 'B']; // ambiguous with too few samples: nearest token of either team
+        }
+        freeTokens.forEach(tok => {
+            if (!allowedTeams.includes(tok.side)) return;
+            pairs.push({ tr, tok, pt, d: Math.hypot(pt.x - tok.x, pt.y - tok.y) });
+        });
+    });
+    pairs.sort((a, b) => a.d - b.d);
+
+    const usedTracks = new Set();
+    const usedTokens = new Set();
+    let assignedAny = false;
+    let needRebuild = false;
+    pairs.forEach(({ tr, tok, pt }) => {
+        if (usedTracks.has(tr.trackId) || usedTokens.has(tok.key)) return;
+        usedTracks.add(tr.trackId);
+        usedTokens.add(tok.key);
+
+        trackBindings[tr.trackId] = { team: tok.side, nomor: tok.nomor, auto: true, manual: false };
+        tokenTargets[tok.key] = { x: pt.x, y: pt.y };
+        const pos = trackerState.tokenPositions[tok.key];
+        if (pos.offFrame) {
+            pos.offFrame = false;
+            needRebuild = true;
+        }
+        assignedAny = true;
+    });
+
+    if (needRebuild) {
+        renderCourtTokens();
+        renderOffFrameTray();
+        renderRosters();
+    }
+    return assignedAny;
+}
+
+// ============================================================
+// CONTINUOUS COURT RENDER (rAF + frame-rate independent LERP)
+// ============================================================
+function renderCourtCanvas(nowMs = performance.now()) {
+    const rawDt = lastCourtRenderTs ? (nowMs - lastCourtRenderTs) / 1000 : 1 / 60;
+    const dt = Math.max(0, Math.min(0.1, rawDt));
+    lastCourtRenderTs = Math.max(lastCourtRenderTs, nowMs);
+    const alpha = Math.max(0, Math.min(1, 1 - Math.pow(1 - COURT_LERP_PER_60FPS, dt * 60)));
+    let moved = false;
+    let needRebuild = false;
+
+    Object.keys(tokenTargets).forEach(key => {
+        const target = tokenTargets[key];
+        const pos = trackerState.tokenPositions[key];
+        if (!target || !pos) return;
+        // Respect manual drag in progress / manual lock
+        if (dragContext && playerKey(dragContext.side, dragContext.nomor) === key) return;
+        if (isPlayerManuallyLocked(key)) return;
+
+        const dx = target.x - pos.x;
+        const dy = target.y - pos.y;
+        if (Math.abs(dx) < 0.05 && Math.abs(dy) < 0.05) return;
+        pos.x += dx * alpha;
+        pos.y += dy * alpha;
+        if (!updateCourtTokenTransform(key, pos.x, pos.y)) needRebuild = true;
+        moved = true;
+    });
+
+    if (needRebuild) renderCourtTokens();
+    return moved;
 }
 
 function updateCourtTokenTransform(key, x, y) {
@@ -1736,7 +1986,7 @@ async function toggleAutoTrack() {
                 }
                 cocoModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
                 updateAIStatus('AI: Aktif', 'active');
-                showToast('🤖 Model AI siap! Klik kotak pemain di video untuk menautkan ke roster.');
+                showToast('🤖 Model AI siap! Pemain otomatis ditautkan ke token roster (klik kotak untuk koreksi manual).');
             } catch (err) {
                 console.error(err);
                 autoTrackEnabled = false;
@@ -1753,6 +2003,8 @@ async function toggleAutoTrack() {
         runDetectionFrame(true);
     } else {
         stopTrackingLoop();
+        releaseAllAutoBindings();
+        tokenTargets = {};
         updateAIStatus('AI: Nonaktif', '');
         document.getElementById('ai-tracks-layer').innerHTML = '';
     }
@@ -2008,14 +2260,26 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
         });
     });
 
-    // Handle lost tracks: mark bound players off-frame after 18 missed frames (~1.5s at ~12 FPS)
+    // Handle lost tracks:
+    //  - AUTO bindings: release after a few missed frames, token holds its last known position
+    //  - MANUAL bindings: keep the lock, mark Off-Camera after ~1.5s, re-show when re-detected
     let offFrameChanged = false;
     activeTracks.forEach(tr => {
         const bound = trackBindings[tr.trackId];
         if (!bound) return;
-        const key = `${bound.team}_${bound.nomor}`;
+        const key = playerKey(bound.team, bound.nomor);
+
+        if (!bound.manual) {
+            if (tr.missedFrames >= AUTO_RELEASE_MISSED_FRAMES) {
+                delete tokenTargets[key]; // stop gliding; keep last known position
+                delete trackBindings[tr.trackId];
+            }
+            return;
+        }
+
         if (tr.missedFrames >= 18 && trackerState.tokenPositions[key] && !trackerState.tokenPositions[key].offFrame) {
             trackerState.tokenPositions[key].offFrame = true;
+            delete tokenTargets[key];
             offFrameChanged = true;
         } else if (tr.missedFrames === 0 && trackerState.tokenPositions[key]?.offFrame) {
             trackerState.tokenPositions[key].offFrame = false;
@@ -2028,6 +2292,8 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
         const isBound = Boolean(trackBindings[tr.trackId]);
         const keep = tr.missedFrames < (isBound ? 28 : 6);
         if (!keep && isBound) {
+            const b = trackBindings[tr.trackId];
+            delete tokenTargets[playerKey(b.team, b.nomor)];
             delete trackBindings[tr.trackId];
         }
         return keep;
@@ -2037,10 +2303,12 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
         renderOffFrameTray();
         renderRosters();
     }
+
+    // Automatic track -> roster assignment (reuses the 14 roster tokens only)
+    autoAssignTracksToRoster();
 }
 
 function smoothAndRenderTracks() {
-    let anyBoundMoved = false;
     let needFullTokenRebuild = false;
     const alpha = 0.35;
     const now = performance.now();
@@ -2058,34 +2326,27 @@ function smoothAndRenderTracks() {
         tr.smoothBbox.w += (tr.bbox.w - tr.smoothBbox.w) * alpha;
         tr.smoothBbox.h += (tr.bbox.h - tr.smoothBbox.h) * alpha;
 
+        // Update court target for bound (manual or auto-assigned) tracks that are currently visible
         const bound = trackBindings[tr.trackId];
-        if (bound && autoFollowEnabled && tr.missedFrames < 18) {
-            // Do not fight manual drag-and-drop override
-            const isDraggingThis = dragContext && dragContext.side === bound.team && dragContext.nomor === bound.nomor;
-            if (isDraggingThis) return;
+        if (!bound || !autoFollowEnabled) return;
+        const maxMissed = bound.manual ? 18 : AUTO_RELEASE_MISSED_FRAMES;
+        if (tr.missedFrames >= maxMissed) return; // hold last known position while undetected
 
-            const footU = tr.smoothBbox.x + tr.smoothBbox.w / 2;
-            const footV = tr.smoothBbox.y + tr.smoothBbox.h;
-            const courtPt = projectToCourtCoords(footU, footV);
-            if (!courtPt) return;
+        const key = playerKey(bound.team, bound.nomor);
+        if (dragContext && playerKey(dragContext.side, dragContext.nomor) === key) return;
+        if (isPlayerManuallyLocked(key)) return;
 
-            const key = `${bound.team}_${bound.nomor}`;
-            if (!trackerState.tokenPositions[key]) {
-                trackerState.tokenPositions[key] = { x: courtPt.x, y: courtPt.y, offFrame: false };
-                needFullTokenRebuild = true;
-            } else {
-                if (trackerState.tokenPositions[key].offFrame) {
-                    trackerState.tokenPositions[key].offFrame = false;
-                    needFullTokenRebuild = true;
-                }
-                trackerState.tokenPositions[key].x += (courtPt.x - trackerState.tokenPositions[key].x) * 0.32;
-                trackerState.tokenPositions[key].y += (courtPt.y - trackerState.tokenPositions[key].y) * 0.32;
-                if (!updateCourtTokenTransform(key, trackerState.tokenPositions[key].x, trackerState.tokenPositions[key].y)) {
-                    needFullTokenRebuild = true;
-                }
-            }
-            anyBoundMoved = true;
+        const courtPt = getTrackFootCourtPoint(tr, true);
+        if (!courtPt) return;
+
+        if (!trackerState.tokenPositions[key]) {
+            trackerState.tokenPositions[key] = { x: courtPt.x, y: courtPt.y, offFrame: false };
+            needFullTokenRebuild = true;
+        } else if (trackerState.tokenPositions[key].offFrame && tr.missedFrames === 0) {
+            trackerState.tokenPositions[key].offFrame = false;
+            needFullTokenRebuild = true;
         }
+        tokenTargets[key] = { x: courtPt.x, y: courtPt.y };
     });
 
     renderTrackBoxesDOM();
@@ -2096,10 +2357,13 @@ function smoothAndRenderTracks() {
         renderRosters();
     }
 
-    if (anyBoundMoved) {
+    // Continuous lerp render of the vertical court tokens toward their tracked targets
+    const anyMoved = renderCourtCanvas(now);
+
+    if (anyMoved) {
         const video = document.getElementById('tactical-video');
         const t = video?.currentTime || 0;
-        if (Math.abs(t - lastAutoKeyframeTime) >= 1.5) {
+        if (video && !video.paused && Math.abs(t - lastAutoKeyframeTime) >= 1.5) {
             lastAutoKeyframeTime = t;
             const snapshot = JSON.parse(JSON.stringify(trackerState.tokenPositions));
             const existingIdx = trackerState.keyframes.findIndex(k => Math.abs(k.time - t) < 0.5);
@@ -2128,7 +2392,7 @@ function renderTrackBoxesDOM() {
         const bound = trackBindings[tr.trackId];
 
         const box = document.createElement('div');
-        box.className = `tt-ai-track-box ${bound ? 'bound-' + bound.team : ''}`;
+        box.className = `tt-ai-track-box ${bound ? 'bound-' + bound.team : ''} ${bound && !bound.manual ? 'auto-bound' : ''}`;
         box.style.left = `${rx + b.x * rw}px`;
         box.style.top = `${ry + b.y * rh}px`;
         box.style.width = `${Math.max(18, b.w * rw)}px`;
@@ -2150,7 +2414,7 @@ function renderTrackBoxesDOM() {
         pill.className = 'tt-ai-track-pill';
         if (bound) {
             const tName = bound.team === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
-            pill.textContent = `${tName} #${bound.nomor}`;
+            pill.textContent = bound.manual ? `🔒 ${tName} #${bound.nomor}` : `${tName} #${bound.nomor} · auto`;
         } else if (tr.suggestedTeam === 'A') {
             pill.textContent = `${tr.trackId} (${trackerState.teamA.name}?)`;
         } else if (tr.suggestedTeam === 'B') {
@@ -2248,26 +2512,23 @@ function bindTrackToActivePlayer() {
 }
 
 function assignTrackToPlayer(trackId, side, nomor) {
-    // Remove any previous track bound to this same player (clean re-link)
-    Object.keys(trackBindings).forEach(tid => {
-        if (trackBindings[tid].team === side && trackBindings[tid].nomor === nomor) {
-            delete trackBindings[tid];
-        }
-    });
-    trackBindings[trackId] = { team: side, nomor };
+    // Manual bind/re-link: remove any previous track bound to this same player (manual or auto)
+    releaseBindingsForPlayer(side, nomor, false);
+    const key = playerKey(side, nomor);
+    delete manualLockUntil[key];
+    trackBindings[trackId] = { team: side, nomor, manual: true, auto: false };
 
     // Immediately project and move bound player's token on Vertical Full Court
     const tr = activeTracks.find(t => t.trackId === trackId);
     if (tr) {
-        const footU = tr.smoothBbox.x + tr.smoothBbox.w / 2;
-        const footV = tr.smoothBbox.y + tr.smoothBbox.h;
-        const courtPt = projectToCourtCoords(footU, footV);
+        const courtPt = getTrackFootCourtPoint(tr, true);
         if (courtPt) {
-            trackerState.tokenPositions[`${side}_${nomor}`] = {
+            trackerState.tokenPositions[key] = {
                 x: courtPt.x,
                 y: courtPt.y,
                 offFrame: false
             };
+            tokenTargets[key] = { x: courtPt.x, y: courtPt.y };
         }
     }
 
@@ -2275,11 +2536,13 @@ function assignTrackToPlayer(trackId, side, nomor) {
     renderTrackBoxesDOM();
     renderOffFrameTray();
     const teamName = side === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
-    showToast(`🤖 ${trackId} ditautkan ke ${teamName} #${nomor}`);
+    showToast(`🔒 ${trackId} dikunci manual ke ${teamName} #${nomor}`);
 }
 
 function unbindCurrentTrack() {
     if (activeBindTrackId && trackBindings[activeBindTrackId]) {
+        const b = trackBindings[activeBindTrackId];
+        delete tokenTargets[playerKey(b.team, b.nomor)];
         delete trackBindings[activeBindTrackId];
         renderTrackBoxesDOM();
         showToast(`Tautan ${activeBindTrackId} dilepas`);

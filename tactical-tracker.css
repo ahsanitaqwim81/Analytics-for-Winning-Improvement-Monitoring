@@ -1397,3 +1397,8 @@ button {
 .tt-ai-ghost-group:hover {
     opacity: 1;
 }
+
+/* Auto-assigned (non-manual) AI track boxes */
+.tt-ai-track-box.auto-bound {
+    border-style: dashed;
+}
