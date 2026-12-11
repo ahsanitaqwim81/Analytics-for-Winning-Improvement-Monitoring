@@ -1249,7 +1249,7 @@ button {
     width: 100%;
     height: 100%;
     pointer-events: none;
-    z-index: 2;
+    z-index: 4;
 }
 .tt-ai-canvas.calibrating {
     pointer-events: auto;
@@ -1261,85 +1261,59 @@ button {
     position: absolute;
     inset: 0;
     pointer-events: none;
-    z-index: 4;
+    z-index: 3;
 }
 
-.tt-ai-track-box {
-    position: absolute;
-    border: 2px solid rgba(56, 189, 248, 0.85);
-    border-radius: 6px;
-    pointer-events: auto;
+#video-player-wrap.ai-track-hover,
+#video-player-wrap.ai-track-hover .tt-video-overlay {
     cursor: pointer;
-    transition: border-color 0.12s, box-shadow 0.12s;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
-}
-.tt-ai-track-box:hover {
-    border-color: #FFFFFF;
-    box-shadow: 0 0 12px rgba(255, 255, 255, 0.55);
-}
-.tt-ai-track-box.bound-A {
-    border-color: var(--teal);
-    box-shadow: 0 0 10px rgba(20, 184, 166, 0.5);
-}
-.tt-ai-track-box.bound-B {
-    border-color: var(--amber);
-    box-shadow: 0 0 10px rgba(245, 158, 11, 0.5);
-}
-
-.tt-ai-track-pill {
-    position: absolute;
-    top: -20px;
-    left: 50%;
-    transform: translateX(-50%);
-    padding: 1px 6px;
-    border-radius: 99px;
-    font-family: 'Barlow Condensed', sans-serif;
-    font-size: 11px;
-    font-weight: 800;
-    white-space: nowrap;
-    background: rgba(11, 27, 43, 0.9);
-    border: 1px solid rgba(56, 189, 248, 0.85);
-    color: #E0F2FE;
-}
-.tt-ai-track-box.bound-A .tt-ai-track-pill {
-    background: var(--teal);
-    border-color: #FFFFFF;
-    color: #041D1B;
-}
-.tt-ai-track-box.bound-B .tt-ai-track-pill {
-    background: var(--amber);
-    border-color: #FFFFFF;
-    color: #1F1302;
-}
-
-.tt-ai-foot-ring {
-    position: absolute;
-    bottom: -6px;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 14px;
-    height: 7px;
-    border-radius: 50%;
-    border: 2px solid currentColor;
-    opacity: 0.9;
 }
 
 .tt-calibration-banner {
     position: absolute;
     top: 10px;
     left: 10px;
+    right: 10px;
+    max-width: calc(100% - 20px);
     z-index: 8;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding: 6px 10px;
     border-radius: 7px;
-    background: rgba(11, 27, 43, 0.92);
+    background: rgba(11, 27, 43, 0.94);
     border: 1px solid var(--amber);
     color: #FDE68A;
     font-size: 11.5px;
     font-weight: 700;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+}
+
+.tt-calib-select {
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: #07131F;
+    border: 1px solid rgba(245, 158, 11, 0.65);
+    color: #F8FAFC;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+}
+.tt-calib-select:focus {
+    outline: none;
+    border-color: var(--teal);
+}
+
+.tt-flip-goal-btn {
+    white-space: nowrap;
+    border-color: rgba(56, 189, 248, 0.4);
+    color: #E0F2FE;
+}
+.tt-flip-goal-btn.flipped {
+    background: var(--amber-soft);
+    border-color: var(--amber);
+    color: var(--amber);
 }
 
 /* 1-Click Track Binding Modal */
@@ -1396,9 +1370,4 @@ button {
 }
 .tt-ai-ghost-group:hover {
     opacity: 1;
-}
-
-/* Auto-assigned (non-manual) AI track boxes */
-.tt-ai-track-box.auto-bound {
-    border-style: dashed;
 }

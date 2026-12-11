@@ -254,6 +254,7 @@ function normalizeTeamData(teamObj, fallbackName, fallbackColor) {
 }
 
 function initDefaultTokenPositions(forceReset = false) {
+    const flipped = typeof isPrimaryGoalAtBottom === 'function' && isPrimaryGoalAtBottom();
     ['A', 'B'].forEach(side => {
         const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
         const slots = side === 'A' ? FORMATION_A_SLOTS : FORMATION_B_SLOTS;
@@ -264,8 +265,8 @@ function initDefaultTokenPositions(forceReset = false) {
             if (forceReset || !trackerState.tokenPositions[key]) {
                 const slot = slots[idx] || { x: 150, y: side === 'A' ? 340 : 220 };
                 trackerState.tokenPositions[key] = {
-                    x: slot.x,
-                    y: slot.y,
+                    x: flipped ? (300 - slot.x) : slot.x,
+                    y: flipped ? (560 - slot.y) : slot.y,
                     offFrame: false
                 };
             }
@@ -302,8 +303,12 @@ function renderNavbar() {
     document.getElementById('nav-timer').textContent = clockStr;
     document.getElementById('live-big-clock').textContent = formatSeconds(trackerState.elapsedSeconds);
 
-    document.getElementById('court-label-top').textContent = `GAWANG ${trackerState.teamB.name.toUpperCase()}`;
-    document.getElementById('court-label-bottom').textContent = `GAWANG ${trackerState.teamA.name.toUpperCase()}`;
+    const goalAtBottom = typeof isPrimaryGoalAtBottom === 'function' && isPrimaryGoalAtBottom();
+    const topTeamName = goalAtBottom ? trackerState.teamA.name : trackerState.teamB.name;
+    const bottomTeamName = goalAtBottom ? trackerState.teamB.name : trackerState.teamA.name;
+    document.getElementById('court-label-top').textContent = `GAWANG ${topTeamName.toUpperCase()}${!goalAtBottom ? ' (◀ VIDEO)' : ''}`;
+    document.getElementById('court-label-bottom').textContent = `GAWANG ${bottomTeamName.toUpperCase()}${goalAtBottom ? ' (◀ VIDEO)' : ''}`;
+    if (typeof updateGoalOrientationUI === 'function') updateGoalOrientationUI();
 }
 
 function renderModeUI() {
@@ -1412,18 +1417,13 @@ function showToast(msg) {
 // CLIENT-SIDE AI PLAYER TRACKING & 4-POINT HOMOGRAPHY ENGINE
 // ============================================================
 const CALIBRATION_STORAGE_KEY = 'awim_court_calibrations';
-const COURT_DST_CORNERS = [
-    { x: 10,  y: 10 },  // Top-Left
-    { x: 290, y: 10 },  // Top-Right
-    { x: 290, y: 550 }, // Bottom-Right
-    { x: 10,  y: 550 }  // Bottom-Left
-];
 const CALIBRATION_STEP_LABELS = [
-    'Klik Sudut 1/4: Kiri-Atas Lapangan',
-    'Klik Sudut 2/4: Kanan-Atas Lapangan',
-    'Klik Sudut 3/4: Kanan-Bawah Lapangan',
-    'Klik Sudut 4/4: Kiri-Bawah Lapangan'
+    '1/4: Klik Sudut Atas Garis Gawang (Far Goal Corner)',
+    '2/4: Klik Sudut Bawah Garis Gawang (Near Goal Corner)',
+    '3/4: Klik Sudut Bawah Garis Tengah / Lawan (Near Midline/Opposite)',
+    '4/4: Klik Sudut Atas Garis Tengah / Lawan (Far Midline/Opposite)'
 ];
+const CALIBRATION_POINT_TAGS = ['1 Gawang Atas', '2 Gawang Bawah', '3 Tengah Bawah', '4 Tengah Atas'];
 
 let cocoModel = null;
 let isModelLoading = false;
@@ -1432,8 +1432,16 @@ let autoFollowEnabled = true;
 let calibrationMode = false;
 let currentVideoName = 'default';
 
-let calibrationPoints = []; // [{ u, v }] normalized 0..1 on rendered video
-let homographyMatrix = null; // 9-element array
+// Horizontal video -> Vertical tactical court orientation & scope:
+// 'half_top':    video visible court -> top half (courtY 0.0..0.5, Gawang Atas)
+// 'half_bottom': video visible court -> bottom half (courtY 0.5..1.0, Gawang Bawah)
+// 'full':        video visible court -> full vertical court (courtY 0.0..1.0)
+let calibrationScope = 'half_top';
+let flipGoalOrientation = false; // In 'full' mode, false = left goal -> Top, true = left goal -> Bottom
+
+let calibrationPoints = []; // [{ u, v }] normalized 0..1 on rendered video (1:FarGoal, 2:NearGoal, 3:NearOpp, 4:FarOpp)
+let homographyMatrix = null;    // Video (u, v) -> Vertical Court (X, Y)
+let invHomographyMatrix = null; // Vertical Court (X, Y) -> Video (u, v) for floor grid overlay
 
 let offscreenCanvas = null;
 let offscreenCtx = null;
@@ -1457,6 +1465,7 @@ let lastCourtRenderTs = 0;
 let lastAutoKeyframeTime = -10;
 let lastDetectionTimestamp = 0;
 let measuredFps = 0;
+let hoveredTrackId = null;
 
 function initAICalibrationAndOverlay() {
     offscreenCanvas = document.createElement('canvas');
@@ -1466,9 +1475,50 @@ function initAICalibrationAndOverlay() {
     if (canvas) {
         canvas.addEventListener('click', handleCalibrationClick);
     }
+
+    const wrap = document.getElementById('video-player-wrap');
+    if (wrap && wrap.addEventListener) {
+        wrap.addEventListener('mousemove', (e) => {
+            if (calibrationMode || !autoTrackEnabled || trackerState.mode !== 'video') {
+                if (hoveredTrackId !== null) {
+                    hoveredTrackId = null;
+                    wrap.classList.remove('ai-track-hover');
+                }
+                return;
+            }
+            const hit = findTrackAtClientPoint(e.clientX, e.clientY);
+            const nextId = hit ? hit.trackId : null;
+            if (nextId !== hoveredTrackId) {
+                hoveredTrackId = nextId;
+                wrap.classList.toggle('ai-track-hover', Boolean(hoveredTrackId));
+                renderAIOverlayCanvas();
+            }
+        });
+        wrap.addEventListener('mouseleave', () => {
+            if (hoveredTrackId !== null) {
+                hoveredTrackId = null;
+                wrap.classList.remove('ai-track-hover');
+                renderAIOverlayCanvas();
+            }
+        });
+        // Capture-phase click so clicking a foot-ring / stick opens bind modal instead of dropping a pin
+        wrap.addEventListener('click', (e) => {
+            if (calibrationMode || !autoTrackEnabled || trackerState.mode !== 'video') return;
+            if (e.target && e.target.closest && e.target.closest('.tt-video-overlay-toolbar, .tt-calibration-banner')) return;
+            const hit = findTrackAtClientPoint(e.clientX, e.clientY);
+            if (!hit) return;
+            e.stopPropagation();
+            e.preventDefault();
+            if (e.shiftKey && trackerState.selectedPlayer) {
+                assignTrackToPlayer(hit.trackId, trackerState.selectedPlayer.team, trackerState.selectedPlayer.nomor);
+            } else {
+                openTrackBindModal(hit.trackId);
+            }
+        }, true);
+    }
+
     window.addEventListener('resize', () => {
-        renderCalibrationCanvas();
-        renderTrackBoxesDOM();
+        renderAIOverlayCanvas();
     });
     loadSavedCalibration();
 }
@@ -1477,28 +1527,190 @@ function getCalibrationKey() {
     return `${trackerState.matchTitle}_${trackerState.teamA.name}_${trackerState.teamB.name}_${currentVideoName}`;
 }
 
+function isPrimaryGoalAtBottom() {
+    return calibrationScope === 'half_bottom' || (calibrationScope === 'full' && flipGoalOrientation);
+}
+
+function polygonSignedArea2(pts) {
+    if (!Array.isArray(pts) || pts.length < 3) return -1;
+    let sum = 0;
+    for (let i = 0; i < pts.length; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        sum += (a.u * b.v - b.u * a.v);
+    }
+    return sum;
+}
+
+// Compute 90°-rotated destination corners on Vertical Full Court (X: 10..290, Y: 10..550)
+// Point order clicked on horizontal video:
+//   1: Far Goal Corner, 2: Near Goal Corner, 3: Near Midline/Opposite, 4: Far Midline/Opposite
+function getCalibrationDstCorners(srcPts) {
+    let yGoal, yOpp;
+    if (calibrationScope === 'half_top') {
+        yGoal = 10;  // normY = 0.0 (Top Goal)
+        yOpp  = 280; // normY = 0.5 (Center Line)
+    } else if (calibrationScope === 'half_bottom') {
+        yGoal = 550; // normY = 1.0 (Bottom Goal)
+        yOpp  = 280; // normY = 0.5 (Center Line)
+    } else {
+        // Full Court
+        yGoal = flipGoalOrientation ? 550 : 10;
+        yOpp  = flipGoalOrientation ? 10  : 550;
+    }
+
+    // Match polygon winding (CCW when goal is on left of video, CW when goal is on right)
+    // so horizontal videoX -> vertical courtY and depth videoY -> horizontal courtX with zero mirror/twist
+    const srcCCW = polygonSignedArea2(srcPts) <= 0;
+    const goalIsTop = yGoal < yOpp;
+    let xFar, xNear;
+    if (goalIsTop) {
+        xFar  = srcCCW ? 290 : 10;
+        xNear = srcCCW ? 10  : 290;
+    } else {
+        xFar  = srcCCW ? 10  : 290;
+        xNear = srcCCW ? 290 : 10;
+    }
+
+    return [
+        { x: xFar,  y: yGoal }, // 1: Sudut Atas Garis Gawang
+        { x: xNear, y: yGoal }, // 2: Sudut Bawah Garis Gawang
+        { x: xNear, y: yOpp  }, // 3: Sudut Bawah Garis Tengah / Lawan
+        { x: xFar,  y: yOpp  }  // 4: Sudut Atas Garis Tengah / Lawan
+    ];
+}
+
+function rebuildHomographyMatrices() {
+    if (Array.isArray(calibrationPoints) && calibrationPoints.length === 4) {
+        const dst = getCalibrationDstCorners(calibrationPoints);
+        homographyMatrix = computeHomography(calibrationPoints, dst);
+        invHomographyMatrix = computeHomography(
+            dst.map(p => ({ u: p.x, v: p.y })),
+            calibrationPoints.map(p => ({ x: p.u, y: p.v }))
+        );
+    } else {
+        homographyMatrix = null;
+        invHomographyMatrix = null;
+    }
+}
+
+function updateGoalOrientationUI() {
+    const scopeSel = document.getElementById('calibration-scope-select');
+    if (scopeSel && scopeSel.value !== calibrationScope) {
+        scopeSel.value = calibrationScope;
+    }
+    const flipBtn = document.getElementById('btn-flip-goal');
+    if (flipBtn) {
+        const atBottom = isPrimaryGoalAtBottom();
+        flipBtn.classList.toggle('flipped', atBottom);
+        flipBtn.textContent = atBottom ? '🔄 Gawang: BAWAH ⬇' : '🔄 Gawang: ATAS ⬆';
+    }
+}
+
+function reflectActiveTokensVertically() {
+    Object.keys(trackerState.tokenPositions).forEach(key => {
+        const pos = trackerState.tokenPositions[key];
+        if (!pos) return;
+        pos.x = Math.max(18, Math.min(282, 300 - pos.x));
+        pos.y = Math.max(18, Math.min(542, 560 - pos.y));
+    });
+    Object.keys(tokenTargets).forEach(key => {
+        const t = tokenTargets[key];
+        if (!t) return;
+        t.x = Math.max(18, Math.min(282, 300 - t.x));
+        t.y = Math.max(18, Math.min(542, 560 - t.y));
+    });
+    // Immediately re-project currently visible bound tracks to the new goal orientation
+    activeTracks.forEach(tr => {
+        const bound = trackBindings[tr.trackId];
+        if (!bound || tr.missedFrames > 3) return;
+        const pt = getTrackFootCourtPoint(tr, true);
+        if (!pt) return;
+        const key = playerKey(bound.team, bound.nomor);
+        if (trackerState.tokenPositions[key]) {
+            trackerState.tokenPositions[key].x = pt.x;
+            trackerState.tokenPositions[key].y = pt.y;
+        }
+        tokenTargets[key] = { x: pt.x, y: pt.y };
+    });
+}
+
+function setCalibrationScope(nextScope) {
+    if (!['half_top', 'half_bottom', 'full'].includes(nextScope)) return;
+    const prevBottom = isPrimaryGoalAtBottom();
+    calibrationScope = nextScope;
+    const nowBottom = isPrimaryGoalAtBottom();
+
+    rebuildHomographyMatrices();
+    saveCalibrationToStorage();
+    if (prevBottom !== nowBottom) {
+        reflectActiveTokensVertically();
+    }
+    renderNavbar();
+    renderCourtTokens();
+    renderAIOverlayCanvas();
+
+    const labels = {
+        half_top: 'Setengah Lapangan (Gawang Atas)',
+        half_bottom: 'Setengah Lapangan (Gawang Bawah)',
+        full: 'Full Court'
+    };
+    showToast(`📐 Mode Kalibrasi: ${labels[nextScope]}`);
+}
+
+function flipCourtGoalOrientation() {
+    const prevBottom = isPrimaryGoalAtBottom();
+    if (calibrationScope === 'half_top') {
+        calibrationScope = 'half_bottom';
+    } else if (calibrationScope === 'half_bottom') {
+        calibrationScope = 'half_top';
+    } else {
+        flipGoalOrientation = !flipGoalOrientation;
+    }
+    const nowBottom = isPrimaryGoalAtBottom();
+
+    rebuildHomographyMatrices();
+    saveCalibrationToStorage();
+    if (prevBottom !== nowBottom) {
+        reflectActiveTokensVertically();
+    }
+    renderNavbar();
+    renderCourtTokens();
+    renderAIOverlayCanvas();
+
+    showToast(nowBottom
+        ? '🔄 Arah dibalik: Gawang kiri video ➔ GAWANG BAWAH'
+        : '🔄 Arah dibalik: Gawang kiri video ➔ GAWANG ATAS');
+}
+
 function loadSavedCalibration() {
     try {
         const all = JSON.parse(localStorage.getItem(CALIBRATION_STORAGE_KEY) || '{}');
-        const pts = all[getCalibrationKey()];
-        if (Array.isArray(pts) && pts.length === 4) {
-            calibrationPoints = pts;
-            homographyMatrix = computeHomography(pts, COURT_DST_CORNERS);
+        const entry = all[getCalibrationKey()];
+        if (entry && entry.v2 && Array.isArray(entry.points)) {
+            calibrationScope = ['half_top', 'half_bottom', 'full'].includes(entry.scope) ? entry.scope : 'half_top';
+            flipGoalOrientation = Boolean(entry.flipGoal);
+            calibrationPoints = entry.points.length === 4 ? entry.points : [];
         } else {
             calibrationPoints = [];
-            homographyMatrix = null;
         }
     } catch (e) {
         calibrationPoints = [];
-        homographyMatrix = null;
     }
+    rebuildHomographyMatrices();
+    updateGoalOrientationUI();
     renderCalibrationCanvas();
 }
 
 function saveCalibrationToStorage() {
     try {
         const all = JSON.parse(localStorage.getItem(CALIBRATION_STORAGE_KEY) || '{}');
-        all[getCalibrationKey()] = calibrationPoints;
+        all[getCalibrationKey()] = {
+            v2: true,
+            scope: calibrationScope,
+            flipGoal: flipGoalOrientation,
+            points: calibrationPoints
+        };
         localStorage.setItem(CALIBRATION_STORAGE_KEY, JSON.stringify(all));
     } catch (e) {
         console.warn('Gagal simpan kalibrasi:', e);
@@ -1545,8 +1757,9 @@ function toggleCalibrationMode() {
     canvas.classList.toggle('calibrating', calibrationMode);
     banner.style.display = calibrationMode ? 'flex' : 'none';
 
+    updateGoalOrientationUI();
     if (calibrationMode && calibrationPoints.length === 4) {
-        document.getElementById('calibration-step-text').textContent = 'Kalibrasi aktif (4 titik tersimpan) — klik Reset untuk ulang';
+        document.getElementById('calibration-step-text').textContent = '✅ 4 Titik Aktif — cek garis 6m/9m atau klik Reset untuk ulang';
     } else if (calibrationMode) {
         updateCalibrationBannerText();
     }
@@ -1555,7 +1768,7 @@ function toggleCalibrationMode() {
 
 function resetCalibration() {
     calibrationPoints = [];
-    homographyMatrix = null;
+    rebuildHomographyMatrices();
     saveCalibrationToStorage();
     updateCalibrationBannerText();
     renderCalibrationCanvas();
@@ -1589,48 +1802,186 @@ function handleCalibrationClick(e) {
     calibrationPoints.push({ u, v });
 
     if (calibrationPoints.length === 4) {
-        homographyMatrix = computeHomography(calibrationPoints, COURT_DST_CORNERS);
+        rebuildHomographyMatrices();
         saveCalibrationToStorage();
-        showToast('📐 Kalibrasi 4 titik berhasil disimpan!');
+        showToast('📐 Kalibrasi 4 titik tersimpan! Grid gawang & garis 6m/9m aktif.');
     }
     updateCalibrationBannerText();
     renderCalibrationCanvas();
 }
 
 function renderCalibrationCanvas() {
-    const canvas = document.getElementById('ai-overlay-canvas');
+    renderAIOverlayCanvas();
+}
+
+// Single source of truth: bottom-center foot ground point (u, v) in normalized [0..1] video space
+function getTrackFootUV(tr, useSmooth = true) {
+    if (useSmooth && Number.isFinite(tr.smoothFootU) && Number.isFinite(tr.smoothFootV)) {
+        return { u: tr.smoothFootU, v: tr.smoothFootV };
+    }
+    if (!useSmooth && Number.isFinite(tr.footU) && Number.isFinite(tr.footV)) {
+        return { u: tr.footU, v: tr.footV };
+    }
+    const b = (useSmooth && tr.smoothBbox) ? tr.smoothBbox : tr.bbox;
+    if (!b) return { u: NaN, v: NaN };
+    return { u: b.x + b.w / 2, v: b.y + b.h };
+}
+
+function getTrackStickMetrics(tr, rect) {
+    const { rx, ry, rw, rh } = rect;
+    const { u, v } = getTrackFootUV(tr, true);
+    const b = tr.smoothBbox || tr.bbox || { w: 0.04, h: 0.12 };
+    const fx = rx + u * rw;
+    const fy = ry + v * rh;
+    const radX = Math.max(10, Math.min(22, b.w * rw * 0.44));
+    const radY = Math.max(4.5, radX * 0.42);
+    const stemLen = Math.max(15, Math.min(32, b.h * rh * 0.34));
+    return { fx, fy, radX, radY, stemLen, badgeY: fy - stemLen - 8 };
+}
+
+function findTrackAtClientPoint(clientX, clientY) {
     const wrap = document.getElementById('video-player-wrap');
-    if (!canvas || !wrap) return;
+    if (!wrap || !autoTrackEnabled || trackerState.mode !== 'video') return null;
+    const wRect = wrap.getBoundingClientRect();
+    const px = clientX - wRect.left;
+    const py = clientY - wRect.top;
+    const vRect = getRenderedVideoRect();
 
-    canvas.width = wrap.clientWidth || 640;
-    canvas.height = wrap.clientHeight || 360;
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    let best = null;
+    let bestDist = 23; // hit radius in px around foot-ring & vertical pointer stick
+    activeTracks.forEach(tr => {
+        if (tr.missedFrames > 3 || (tr.hits || 0) < 3) return;
+        const { fx, fy, radX, badgeY } = getTrackStickMetrics(tr, vRect);
+        const clampedY = Math.max(badgeY - 6, Math.min(fy + 4, py));
+        const dx = (px - fx) / Math.max(1, radX / 14);
+        const dy = py - clampedY;
+        const d = Math.hypot(dx, dy);
+        if (d < bestDist) {
+            bestDist = d;
+            best = tr;
+        }
+    });
+    return best;
+}
 
-    if (!calibrationPoints.length) return;
-    if (!calibrationMode && !autoTrackEnabled) return;
+function projectCourtToVideoPx(courtX, courtY, vRect) {
+    if (!invHomographyMatrix) return null;
+    const h = invHomographyMatrix;
+    const w = h[6] * courtX + h[7] * courtY + h[8];
+    if (Math.abs(w) < 1e-6) return null;
+    const u = (h[0] * courtX + h[1] * courtY + h[2]) / w;
+    const v = (h[3] * courtX + h[4] * courtY + h[5]) / w;
+    if (!Number.isFinite(u) || !Number.isFinite(v)) return null;
+    return { x: vRect.rx + u * vRect.rw, y: vRect.ry + v * vRect.rh };
+}
 
-    const { rx, ry, rw, rh } = getRenderedVideoRect();
-    const ptsPx = calibrationPoints.map(p => ({ x: rx + p.u * rw, y: ry + p.v * rh }));
+function buildCourtGoalArcPoints(isTopGoal, radius) {
+    const yBase = isTopGoal ? 10 : 550;
+    const dir = isTopGoal ? 1 : -1;
+    const pts = [];
+    // Left arc around left goalpost (129, yBase), clipped to left sideline X >= 10
+    const cosMinLeft = Math.max(-1, (10 - 129) / radius);
+    const thetaStart = Math.acos(cosMinLeft); // PI when radius=84 (6m), ~2.80 rad when radius=126 (9m)
+    const stepsArc = 10;
+    for (let i = 0; i <= stepsArc; i++) {
+        const th = thetaStart - (thetaStart - Math.PI / 2) * (i / stepsArc);
+        pts.push({ x: 129 + radius * Math.cos(th), y: yBase + dir * radius * Math.sin(th) });
+    }
+    // Straight 3m segment parallel to goal line (129..171)
+    for (let i = 1; i <= 3; i++) {
+        pts.push({ x: 129 + (42 * i) / 4, y: yBase + dir * radius });
+    }
+    // Right arc around right goalpost (171, yBase), clipped to right sideline X <= 290
+    const cosMaxRight = Math.min(1, (290 - 171) / radius);
+    const thetaEnd = Math.acos(cosMaxRight); // 0 when radius=84 (6m), ~0.34 rad when radius=126 (9m)
+    for (let i = 0; i <= stepsArc; i++) {
+        const th = Math.PI / 2 - (Math.PI / 2 - thetaEnd) * (i / stepsArc);
+        pts.push({ x: 171 + radius * Math.cos(th), y: yBase + dir * radius * Math.sin(th) });
+    }
+    return pts;
+}
 
-    ctx.save();
-    ctx.strokeStyle = calibrationMode ? '#F59E0B' : 'rgba(245, 158, 11, 0.35)';
-    ctx.lineWidth = calibrationMode ? 2.2 : 1.2;
-    ctx.setLineDash([6, 4]);
+function strokeProjectedPolyline(ctx, courtPts, vRect, closePoly = false) {
+    const pxPts = courtPts.map(p => projectCourtToVideoPx(p.x, p.y, vRect)).filter(Boolean);
+    if (pxPts.length < 2) return null;
     ctx.beginPath();
-    ptsPx.forEach((p, idx) => {
+    pxPts.forEach((p, idx) => {
         if (idx === 0) ctx.moveTo(p.x, p.y);
         else ctx.lineTo(p.x, p.y);
     });
-    if (ptsPx.length === 4) ctx.closePath();
+    if (closePoly) ctx.closePath();
     ctx.stroke();
+    return pxPts;
+}
 
-    if (calibrationMode) {
-        ctx.setLineDash([]);
+function drawCalibratedGoalZone(ctx, isTopGoal, vRect, alphaMul) {
+    const yGoal = isTopGoal ? 10 : 550;
+    const dir = isTopGoal ? 1 : -1;
+    const accent = isTopGoal ? '#F59E0B' : '#14B8A6';
+
+    // 6m Goal Area Crease (filled translucent + solid arc)
+    const arc6m = buildCourtGoalArcPoints(isTopGoal, 84);
+    const poly6m = [{ x: 45, y: yGoal }, ...arc6m, { x: 255, y: yGoal }];
+    const px6m = poly6m.map(p => projectCourtToVideoPx(p.x, p.y, vRect)).filter(Boolean);
+    if (px6m.length >= 4) {
+        ctx.save();
+        ctx.beginPath();
+        px6m.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+        ctx.closePath();
+        ctx.globalAlpha = 0.09 * alphaMul;
+        ctx.fillStyle = accent;
+        ctx.fill();
+        ctx.restore();
+    }
+
+    ctx.save();
+    ctx.globalAlpha = 0.55 * alphaMul;
+    ctx.strokeStyle = '#E2E8F0';
+    ctx.lineWidth = 1.4;
+    if (ctx.setLineDash) ctx.setLineDash([]);
+    strokeProjectedPolyline(ctx, arc6m, vRect, false);
+
+    // 7m Penalty Mark & 4m GK mark
+    const y7m = yGoal + dir * 98;
+    const y4m = yGoal + dir * 56;
+    strokeProjectedPolyline(ctx, [{ x: 142, y: y7m }, { x: 158, y: y7m }], vRect, false);
+    strokeProjectedPolyline(ctx, [{ x: 145, y: y4m }, { x: 155, y: y4m }], vRect, false);
+
+    // 9m Free-Throw Dashed Arc
+    ctx.globalAlpha = 0.44 * alphaMul;
+    ctx.lineWidth = 1.25;
+    if (ctx.setLineDash) ctx.setLineDash([5, 4]);
+    const arc9m = buildCourtGoalArcPoints(isTopGoal, 126);
+    strokeProjectedPolyline(ctx, arc9m, vRect, false);
+
+    // Goal Mouth (3m posts X: 129..171 on goal line)
+    if (ctx.setLineDash) ctx.setLineDash([]);
+    ctx.globalAlpha = 0.85 * alphaMul;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2.4;
+    strokeProjectedPolyline(ctx, [{ x: 129, y: yGoal }, { x: 171, y: yGoal }], vRect, false);
+    ctx.restore();
+}
+
+function drawCalibratedCourtGrid(ctx, vRect) {
+    const { rx, ry, rw, rh } = vRect;
+    const ptsPx = calibrationPoints.map(p => ({ x: rx + p.u * rw, y: ry + p.v * rh }));
+    const alphaMul = calibrationMode ? 1.25 : 0.72;
+
+    // If < 4 points clicked so far, draw in-progress polygon & numbered handles
+    if (calibrationPoints.length < 4 || !invHomographyMatrix) {
+        ctx.save();
+        ctx.strokeStyle = '#F59E0B';
+        ctx.lineWidth = 2.0;
+        if (ctx.setLineDash) ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ptsPx.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+        ctx.stroke();
+        if (ctx.setLineDash) ctx.setLineDash([]);
         ptsPx.forEach((p, idx) => {
             ctx.fillStyle = '#F59E0B';
             ctx.beginPath();
-            ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+            ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = '#0B1B2B';
             ctx.font = 'bold 10px Barlow, sans-serif';
@@ -1638,7 +1989,231 @@ function renderCalibrationCanvas() {
             ctx.textBaseline = 'middle';
             ctx.fillText(String(idx + 1), p.x, p.y);
         });
+        ctx.restore();
+        return;
     }
+
+    // Full 4-point calibrated perspective court & goal alignment grid
+    ctx.save();
+    const yMin = calibrationScope === 'half_bottom' ? 280 : 10;
+    const yMax = calibrationScope === 'half_top' ? 280 : 550;
+
+    // Outer calibrated court boundary
+    ctx.globalAlpha = 0.36 * alphaMul;
+    ctx.strokeStyle = '#38BDF8';
+    ctx.lineWidth = 1.3;
+    if (ctx.setLineDash) ctx.setLineDash([]);
+    strokeProjectedPolyline(ctx, [
+        { x: 10, y: yMin }, { x: 290, y: yMin },
+        { x: 290, y: yMax }, { x: 10, y: yMax }
+    ], vRect, true);
+
+    // Subtle longitudinal center axis guide (X = 150) for goal-to-midline symmetry check
+    ctx.globalAlpha = 0.22 * alphaMul;
+    if (ctx.setLineDash) ctx.setLineDash([4, 5]);
+    strokeProjectedPolyline(ctx, [{ x: 150, y: yMin }, { x: 150, y: yMax }], vRect, false);
+
+    // Center Line (Y = 280) & Center Circle arc
+    if (ctx.setLineDash) ctx.setLineDash([]);
+    ctx.globalAlpha = 0.42 * alphaMul;
+    ctx.strokeStyle = '#E2E8F0';
+    ctx.lineWidth = 1.3;
+    strokeProjectedPolyline(ctx, [{ x: 10, y: 280 }, { x: 290, y: 280 }], vRect, false);
+
+    const circlePts = [];
+    for (let i = 0; i <= 24; i++) {
+        const th = (Math.PI * 2 * i) / 24;
+        const cy = 280 + 24 * Math.sin(th);
+        if (cy >= yMin - 1 && cy <= yMax + 1) {
+            circlePts.push({ x: 150 + 24 * Math.cos(th), y: cy });
+        }
+    }
+    if (circlePts.length >= 2) {
+        strokeProjectedPolyline(ctx, circlePts, vRect, calibrationScope === 'full');
+    }
+    ctx.restore();
+
+    // Draw 6m, 7m, 9m & Goal Mouth for visible goal(s)
+    if (calibrationScope === 'half_top' || calibrationScope === 'full') {
+        drawCalibratedGoalZone(ctx, true, vRect, alphaMul);
+    }
+    if (calibrationScope === 'half_bottom' || calibrationScope === 'full') {
+        drawCalibratedGoalZone(ctx, false, vRect, alphaMul);
+    }
+
+    // Highlight Goal Line edge (Point 1 -> Point 2) & show corner handles while calibrating
+    if (calibrationMode) {
+        ctx.save();
+        ctx.strokeStyle = '#14B8A6';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(ptsPx[0].x, ptsPx[0].y);
+        ctx.lineTo(ptsPx[1].x, ptsPx[1].y);
+        ctx.stroke();
+
+        ptsPx.forEach((p, idx) => {
+            ctx.fillStyle = idx < 2 ? '#14B8A6' : '#F59E0B';
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#06121C';
+            ctx.font = 'bold 10px Barlow, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(idx + 1), p.x, p.y);
+
+            const tag = CALIBRATION_POINT_TAGS[idx] || '';
+            if (tag) {
+                ctx.fillStyle = 'rgba(11, 27, 43, 0.85)';
+                const tw = ctx.measureText(tag).width + 8;
+                ctx.fillRect(p.x - tw / 2, p.y + 10, tw, 13);
+                ctx.fillStyle = '#F8FAFC';
+                ctx.font = '600 9.5px Barlow, sans-serif';
+                ctx.fillText(tag, p.x, p.y + 16.5);
+            }
+        });
+        ctx.restore();
+    }
+}
+
+// Lightweight single-canvas renderer: 4-point court alignment grid + foot-ring & directional stick pointers
+function renderAIOverlayCanvas() {
+    const canvas = document.getElementById('ai-overlay-canvas');
+    const wrap = document.getElementById('video-player-wrap');
+    if (!canvas || !wrap) return;
+
+    const cw = wrap.clientWidth || 640;
+    const ch = wrap.clientHeight || 360;
+    if (canvas.width !== cw) canvas.width = cw;
+    if (canvas.height !== ch) canvas.height = ch;
+
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, cw, ch);
+
+    const showCalib = calibrationPoints.length > 0 && (calibrationMode || (autoTrackEnabled && trackerState.mode === 'video'));
+    const showTracks = autoTrackEnabled && trackerState.mode === 'video';
+    if (!showCalib && !showTracks) return;
+
+    const vRect = getRenderedVideoRect();
+    const { rw, rh } = vRect;
+
+    // 1. Calibrated perspective court / 6m / 9m alignment grid overlay
+    if (showCalib) {
+        drawCalibratedCourtGrid(ctx, vRect);
+    }
+
+    if (!showTracks || !ctx.ellipse) return;
+
+    // 2. Lightweight Foot-Ring + Directional/Center Stick Pointer Markers
+    ctx.save();
+    ctx.font = '700 10.5px "Barlow Condensed", Barlow, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    activeTracks.forEach(tr => {
+        if (tr.missedFrames > 3 || (tr.hits || 0) < 3) return;
+        const bound = trackBindings[tr.trackId];
+        const isHovered = hoveredTrackId === tr.trackId;
+        const { fx, fy, radX, radY, stemLen, badgeY } = getTrackStickMetrics(tr, vRect);
+        if (!Number.isFinite(fx) || !Number.isFinite(fy)) return;
+
+        const teamSide = bound ? bound.team : (tr.autoTeam || tr.suggestedTeam || null);
+        const baseColor = teamSide === 'A'
+            ? (trackerState.teamA.color || '#14B8A6')
+            : teamSide === 'B'
+                ? (trackerState.teamB.color || '#F59E0B')
+                : '#38BDF8';
+        const ringColor = isHovered ? '#FFFFFF' : baseColor;
+
+        // (a) Ground Foot-Ring at bottom-center foot contact point
+        ctx.beginPath();
+        ctx.ellipse(fx, fy, radX, radY, 0, 0, Math.PI * 2);
+        ctx.globalAlpha = bound ? 0.18 : 0.09;
+        ctx.fillStyle = baseColor;
+        ctx.fill();
+
+        ctx.globalAlpha = bound || isHovered ? 0.95 : 0.72;
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = isHovered ? 2.2 : (bound ? 1.75 : 1.3);
+        ctx.setLineDash(bound && bound.manual ? [] : [4, 2.5]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Center ground-point dot (exact anchor projected to vertical court)
+        ctx.beginPath();
+        ctx.arc(fx, fy, 2.1, 0, Math.PI * 2);
+        ctx.fillStyle = ringColor;
+        ctx.fill();
+
+        // (b) Directional ground movement pointer line when player is in motion
+        const vu = Number.isFinite(tr.vFootU) ? tr.vFootU : (tr.vx || 0);
+        const vv = Number.isFinite(tr.vFootV) ? tr.vFootV : (tr.vy || 0);
+        const speedNorm = Math.hypot(vu, vv);
+        if (speedNorm > 0.025) {
+            const vxPx = vu * rw;
+            const vyPx = vv * rh;
+            const magPx = Math.hypot(vxPx, vyPx) || 1;
+            const ux = vxPx / magPx;
+            const uy = vyPx / magPx;
+            const startX = fx + ux * (radX * 0.85);
+            const startY = fy + uy * (radY * 0.85);
+            const arrowLen = Math.min(24, 7 + speedNorm * 42);
+            const tipX = startX + ux * arrowLen;
+            const tipY = startY + uy * arrowLen;
+
+            ctx.beginPath();
+            ctx.moveTo(startX, startY);
+            ctx.lineTo(tipX, tipY);
+            // Minimalist 2-tick arrowhead
+            const ah = 4.5;
+            ctx.moveTo(tipX - ux * ah - uy * (ah * 0.6), tipY - uy * ah + ux * (ah * 0.6));
+            ctx.lineTo(tipX, tipY);
+            ctx.lineTo(tipX - ux * ah + uy * (ah * 0.6), tipY - uy * ah - ux * (ah * 0.6));
+            ctx.strokeStyle = ringColor;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+        }
+
+        // (c) Subtle vertical stick stem from foot-ring center toward player torso
+        const stemTopY = fy - stemLen;
+        ctx.globalAlpha = bound || isHovered ? 0.82 : 0.55;
+        ctx.beginPath();
+        ctx.moveTo(fx, fy);
+        ctx.lineTo(fx, stemTopY);
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+
+        // (d) Compact jersey / track badge at top of stick
+        const label = bound
+            ? (bound.manual ? `🔒#${bound.nomor}` : `#${bound.nomor}`)
+            : tr.trackId;
+        const padX = 5;
+        const textW = ctx.measureText(label).width;
+        const pillW = Math.max(20, textW + padX * 2);
+        const pillH = 14;
+        const pillX = fx - pillW / 2;
+        const pillY = badgeY - pillH / 2;
+
+        ctx.globalAlpha = 0.92;
+        ctx.fillStyle = bound ? baseColor : 'rgba(11, 27, 43, 0.88)';
+        ctx.beginPath();
+        if (ctx.roundRect) {
+            ctx.roundRect(pillX, pillY, pillW, pillH, 7);
+        } else {
+            ctx.rect(pillX, pillY, pillW, pillH);
+        }
+        ctx.fill();
+
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = isHovered || (bound && bound.manual) ? '#FFFFFF' : baseColor;
+        ctx.stroke();
+
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = bound ? '#06121C' : '#E2E8F0';
+        ctx.fillText(label, fx, badgeY + 0.5);
+    });
+
     ctx.restore();
 }
 
@@ -1701,9 +2276,25 @@ function projectToCourtCoords(u, v) {
             return null;
         }
     } else {
-        // Fallback direct normalized mapping if not calibrated yet
-        cx = 10 + u * 280;
-        cy = 10 + v * 540;
+        // 90°-rotated fallback for horizontal handball video -> vertical full-court map:
+        //   videoX (u: left goal -> right midline/goal) => vertical length courtY
+        //   videoY (v: far sideline -> near sideline)   => horizontal width courtX
+        const uNorm = Math.max(0, Math.min(1, (u - 0.04) / 0.92));
+        const vNorm = Math.max(0, Math.min(1, (v - 0.18) / 0.74));
+        const atBottom = isPrimaryGoalAtBottom();
+
+        let normY;
+        if (calibrationScope === 'half_top') {
+            normY = uNorm * 0.5;          // 0.0 (Top Goal) .. 0.5 (Center Line)
+        } else if (calibrationScope === 'half_bottom') {
+            normY = 1.0 - uNorm * 0.5;    // 1.0 (Bottom Goal) .. 0.5 (Center Line)
+        } else {
+            normY = atBottom ? (1.0 - uNorm) : uNorm; // Full Court 0.0 .. 1.0
+        }
+        const normX = atBottom ? vNorm : (1.0 - vNorm);
+
+        cx = 10 + normX * 280;
+        cy = 10 + normY * 540;
     }
     if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
     return {
@@ -1741,10 +2332,8 @@ function isPlayerManuallyLocked(key) {
 }
 
 function getTrackFootCourtPoint(tr, useSmooth = true) {
-    const b = useSmooth && tr.smoothBbox ? tr.smoothBbox : tr.bbox;
-    const footU = b.x + b.w / 2; // bottom-center foot point
-    const footV = b.y + b.h;
-    return projectToCourtCoords(footU, footV);
+    const { u, v } = getTrackFootUV(tr, useSmooth); // bottom-center foot-ring single source of truth
+    return projectToCourtCoords(u, v);
 }
 
 function releaseBindingsForPlayer(team, nomor, onlyAuto = false) {
@@ -1986,7 +2575,7 @@ async function toggleAutoTrack() {
                 }
                 cocoModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
                 updateAIStatus('AI: Aktif', 'active');
-                showToast('🤖 Model AI siap! Pemain otomatis ditautkan ke token roster (klik kotak untuk koreksi manual).');
+                showToast('🤖 Model AI siap! Foot-ring otomatis ditautkan ke token roster (klik cincin kaki untuk koreksi manual).');
             } catch (err) {
                 console.error(err);
                 autoTrackEnabled = false;
@@ -2005,10 +2594,12 @@ async function toggleAutoTrack() {
         stopTrackingLoop();
         releaseAllAutoBindings();
         tokenTargets = {};
+        hoveredTrackId = null;
         updateAIStatus('AI: Nonaktif', '');
-        document.getElementById('ai-tracks-layer').innerHTML = '';
+        const tracksLayer = document.getElementById('ai-tracks-layer');
+        if (tracksLayer) tracksLayer.innerHTML = '';
     }
-    renderCalibrationCanvas();
+    renderAIOverlayCanvas();
 }
 
 const DETECTION_INTERVAL_MS = 75; // Target ~10–13+ FPS for fast handball play
@@ -2120,7 +2711,9 @@ async function runDetectionFrame(forceRun = false) {
             const suggestedTeam = suggestTeamByColor(rgb);
             detections.push({
                 bbox,
-                cx: bbox.x + bbox.w / 2,
+                footU,
+                footV,
+                cx: footU,
                 cy: bbox.y + bbox.h / 2,
                 rgb,
                 suggestedTeam
@@ -2219,13 +2812,24 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
         if (bestIdx >= 0) {
             usedDet.add(bestIdx);
             const det = detections[bestIdx];
+            const detFootU = Number.isFinite(det.footU) ? det.footU : (det.bbox.x + det.bbox.w / 2);
+            const detFootV = Number.isFinite(det.footV) ? det.footV : (det.bbox.y + det.bbox.h);
+            const prevFootU = Number.isFinite(tr.footU) ? tr.footU : (tr.bbox.x + tr.bbox.w / 2);
+            const prevFootV = Number.isFinite(tr.footV) ? tr.footV : (tr.bbox.y + tr.bbox.h);
+
             // Exponentially smoothed velocity (clamped to avoid spikes)
             const rawVx = Math.max(-1.2, Math.min(1.2, (det.bbox.x - tr.bbox.x) / dtSec));
             const rawVy = Math.max(-1.2, Math.min(1.2, (det.bbox.y - tr.bbox.y) / dtSec));
+            const rawVFootU = Math.max(-1.2, Math.min(1.2, (detFootU - prevFootU) / dtSec));
+            const rawVFootV = Math.max(-1.2, Math.min(1.2, (detFootV - prevFootV) / dtSec));
             tr.vx = (tr.vx || 0) * 0.55 + rawVx * 0.45;
             tr.vy = (tr.vy || 0) * 0.55 + rawVy * 0.45;
+            tr.vFootU = (tr.vFootU || 0) * 0.55 + rawVFootU * 0.45;
+            tr.vFootV = (tr.vFootV || 0) * 0.55 + rawVFootV * 0.45;
 
             tr.bbox = det.bbox;
+            tr.footU = detFootU;
+            tr.footV = detFootV;
             tr.cx = det.cx;
             tr.cy = det.cy;
             tr.rgb = det.rgb;
@@ -2238,16 +2842,26 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
             // Dampen velocity while undetected
             tr.vx = (tr.vx || 0) * 0.6;
             tr.vy = (tr.vy || 0) * 0.6;
+            tr.vFootU = (tr.vFootU || 0) * 0.6;
+            tr.vFootV = (tr.vFootV || 0) * 0.6;
         }
     });
 
     // Spawn new tracks for unmatched detections (require hits >= 3 to confirm)
     detections.forEach((det, idx) => {
         if (usedDet.has(idx)) return;
+        const detFootU = Number.isFinite(det.footU) ? det.footU : (det.bbox.x + det.bbox.w / 2);
+        const detFootV = Number.isFinite(det.footV) ? det.footV : (det.bbox.y + det.bbox.h);
         activeTracks.push({
             trackId: `T${nextTrackSeq++}`,
             bbox: det.bbox,
             smoothBbox: { ...det.bbox },
+            footU: detFootU,
+            footV: detFootV,
+            smoothFootU: detFootU,
+            smoothFootV: detFootV,
+            vFootU: 0,
+            vFootV: 0,
             cx: det.cx,
             cy: det.cy,
             vx: 0,
@@ -2326,6 +2940,16 @@ function smoothAndRenderTracks() {
         tr.smoothBbox.w += (tr.bbox.w - tr.smoothBbox.w) * alpha;
         tr.smoothBbox.h += (tr.bbox.h - tr.smoothBbox.h) * alpha;
 
+        // Smooth bottom-center foot-ring ground point (single source of truth for video ring + vertical court)
+        const baseFootU = Number.isFinite(tr.footU) ? tr.footU : (tr.bbox.x + tr.bbox.w / 2);
+        const baseFootV = Number.isFinite(tr.footV) ? tr.footV : (tr.bbox.y + tr.bbox.h);
+        const predFootU = Math.max(0, Math.min(1, baseFootU + (tr.vFootU ?? tr.vx ?? 0) * dtPred));
+        const predFootV = Math.max(0, Math.min(1, baseFootV + (tr.vFootV ?? tr.vy ?? 0) * dtPred));
+        if (!Number.isFinite(tr.smoothFootU)) tr.smoothFootU = predFootU;
+        if (!Number.isFinite(tr.smoothFootV)) tr.smoothFootV = predFootV;
+        tr.smoothFootU += (predFootU - tr.smoothFootU) * alpha;
+        tr.smoothFootV += (predFootV - tr.smoothFootV) * alpha;
+
         // Update court target for bound (manual or auto-assigned) tracks that are currently visible
         const bound = trackBindings[tr.trackId];
         if (!bound || !autoFollowEnabled) return;
@@ -2377,59 +3001,8 @@ function smoothAndRenderTracks() {
 }
 
 function renderTrackBoxesDOM() {
-    const layer = document.getElementById('ai-tracks-layer');
-    if (!layer || !autoTrackEnabled || trackerState.mode !== 'video') {
-        if (layer) layer.innerHTML = '';
-        return;
-    }
-
-    const { rx, ry, rw, rh } = getRenderedVideoRect();
-    layer.innerHTML = '';
-
-    activeTracks.forEach(tr => {
-        if (tr.missedFrames > 3 || (tr.hits || 0) < 3) return;
-        const b = tr.smoothBbox;
-        const bound = trackBindings[tr.trackId];
-
-        const box = document.createElement('div');
-        box.className = `tt-ai-track-box ${bound ? 'bound-' + bound.team : ''} ${bound && !bound.manual ? 'auto-bound' : ''}`;
-        box.style.left = `${rx + b.x * rw}px`;
-        box.style.top = `${ry + b.y * rh}px`;
-        box.style.width = `${Math.max(18, b.w * rw)}px`;
-        box.style.height = `${Math.max(28, b.h * rh)}px`;
-        box.title = bound
-            ? `Terhubung: ${bound.team === 'A' ? trackerState.teamA.name : trackerState.teamB.name} #${bound.nomor} (Klik untuk re-link)`
-            : `Track ${tr.trackId} (Klik untuk tautkan ke pemain)`;
-
-        box.onclick = (e) => {
-            e.stopPropagation();
-            if (e.shiftKey && trackerState.selectedPlayer) {
-                assignTrackToPlayer(tr.trackId, trackerState.selectedPlayer.team, trackerState.selectedPlayer.nomor);
-            } else {
-                openTrackBindModal(tr.trackId);
-            }
-        };
-
-        const pill = document.createElement('div');
-        pill.className = 'tt-ai-track-pill';
-        if (bound) {
-            const tName = bound.team === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
-            pill.textContent = bound.manual ? `🔒 ${tName} #${bound.nomor}` : `${tName} #${bound.nomor} · auto`;
-        } else if (tr.suggestedTeam === 'A') {
-            pill.textContent = `${tr.trackId} (${trackerState.teamA.name}?)`;
-        } else if (tr.suggestedTeam === 'B') {
-            pill.textContent = `${tr.trackId} (${trackerState.teamB.name}?)`;
-        } else {
-            pill.textContent = `${tr.trackId} (Netral)`;
-        }
-
-        const foot = document.createElement('div');
-        foot.className = 'tt-ai-foot-ring';
-
-        box.appendChild(pill);
-        box.appendChild(foot);
-        layer.appendChild(box);
-    });
+    // Legacy DOM full-body boxes replaced by lightweight canvas foot-ring + stick pointers
+    renderAIOverlayCanvas();
 }
 
 // ============================================================

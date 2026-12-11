@@ -70,7 +70,7 @@
             <div class="tt-card-title">📹 VIDEO REKAMAN / LIVE FEED</div>
             <div class="tt-card-actions">
                 <span class="tt-ai-status" id="ai-track-status" title="Status AI Player Tracking">AI: Siap</span>
-                <button type="button" class="tt-btn-sm tt-ai-toggle" id="btn-autotrack" onclick="toggleAutoTrack()" title="Aktifkan/Matikan Deteksi Pemain Otomatis di Browser">🤖 Auto-Track: OFF</button>
+                <button type="button" class="tt-btn-sm tt-ai-toggle" id="btn-autotrack" onclick="toggleAutoTrack()" title="Aktifkan/Matikan Pelacakan Foot-Ring Otomatis di Browser">🤖 Auto-Track: OFF</button>
                 <button type="button" class="tt-btn-sm" id="btn-calibrate" onclick="toggleCalibrationMode()" title="Klik 4 sudut lapangan pada video untuk kalibrasi perspektif">📐 Kalibrasi Lapangan (4 Titik)</button>
                 <span class="tt-mode-indicator live" id="feed-mode-indicator">● LIVE MODE</span>
                 <button type="button" class="tt-btn-sm" onclick="triggerVideoImport()">📁 Import Video</button>
@@ -100,13 +100,18 @@
             <!-- Video Player Mode Stage -->
             <div class="tt-player-wrap" id="video-player-wrap" style="display:none;">
                 <video id="tactical-video" preload="metadata" playsinline></video>
-                <!-- AI Detection + 4-Point Homography Calibration Layer -->
+                <!-- AI Foot-Ring + Stick Pointer & 4-Point Homography Canvas Layer -->
                 <canvas id="ai-overlay-canvas" class="tt-ai-canvas"></canvas>
-                <div id="ai-tracks-layer" class="tt-ai-tracks-layer"></div>
+                <div id="ai-tracks-layer" class="tt-ai-tracks-layer" aria-hidden="true"></div>
                 <!-- Optional Visual Marker Overlay on Video -->
                 <div class="tt-video-overlay" id="video-marker-overlay" onclick="handleVideoOverlayClick(event)"></div>
                 <div class="tt-calibration-banner" id="calibration-banner" style="display:none;">
-                    <span id="calibration-step-text">Klik Sudut 1/4: Kiri-Atas Lapangan</span>
+                    <select id="calibration-scope-select" class="tt-calib-select" onchange="setCalibrationScope(this.value)" title="Area lapangan yang terlihat di video">
+                        <option value="half_top">Setengah Lapangan (Gawang Atas)</option>
+                        <option value="half_bottom">Setengah Lapangan (Gawang Bawah)</option>
+                        <option value="full">Full Court</option>
+                    </select>
+                    <span id="calibration-step-text">1/4: Sudut Atas Garis Gawang (Far Goal Corner)</span>
                     <button type="button" class="tt-btn-xxs" onclick="resetCalibration()">↺ Reset</button>
                     <button type="button" class="tt-btn-xxs" onclick="toggleCalibrationMode()">Selesai</button>
                 </div>
@@ -172,6 +177,7 @@
     <section class="tt-card tt-col-court">
         <div class="tt-card-header">
             <div class="tt-card-title">🤾 PETA TAKTIS (FULL COURT - VERTIKAL)</div>
+            <button type="button" class="tt-btn-xs tt-flip-goal-btn" id="btn-flip-goal" onclick="flipCourtGoalOrientation()" title="Balik pemetaan gawang kiri video ke Gawang Atas atau Gawang Bawah (misal saat ganti babak)">🔄 Balik Arah Gawang</button>
         </div>
 
         <div class="tt-court-toolbar">
