@@ -6,7 +6,8 @@
     <title>AWIM HANDBALL STATS - Tactical Live &amp; Video Tracker</title>
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=Barlow:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="tactical-tracker.css">
-    <!-- Client-Side AI Detection (TensorFlow.js + COCO-SSD, 100% Browser-Only) -->
+    <!-- Client-Side AI Detection: ONNX Runtime Web (YOLOv8n/YOLO11n) + TensorFlow.js COCO-SSD Fallback -->
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.all.min.js" defer></script>
     <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js" defer></script>
     <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js" defer></script>
 </head>
@@ -58,8 +59,9 @@
     </div>
 </header>
 
-<!-- HIDDEN VIDEO INPUT -->
+<!-- HIDDEN VIDEO & ONNX MODEL INPUTS -->
 <input type="file" id="video-file-input" accept="video/mp4,video/webm,video/quicktime,video/*" style="display:none" onchange="handleVideoFileSelect(event)">
+<input type="file" id="onnx-model-input" accept=".onnx" style="display:none" onchange="handleLocalOnnxSelect(event)">
 
 <!-- MAIN 3-COLUMN DASHBOARD -->
 <main class="tt-main-grid">
@@ -69,9 +71,11 @@
         <div class="tt-card-header">
             <div class="tt-card-title">📹 VIDEO REKAMAN / LIVE FEED</div>
             <div class="tt-card-actions">
-                <span class="tt-ai-status" id="ai-track-status" title="Status AI Player Tracking">AI: Siap</span>
-                <button type="button" class="tt-btn-sm tt-ai-toggle" id="btn-autotrack" onclick="toggleAutoTrack()" title="Aktifkan/Matikan Pelacakan Foot-Ring Otomatis di Browser">🤖 Auto-Track: OFF</button>
-                <button type="button" class="tt-btn-sm" id="btn-calibrate" onclick="toggleCalibrationMode()" title="Klik 4 sudut lapangan pada video untuk kalibrasi perspektif">📐 Kalibrasi Lapangan (4 Titik)</button>
+                <span class="tt-ai-status" id="ai-track-status" title="Status AI Engine (YOLO ONNX / COCO-SSD WebGL)">AI: Siap</span>
+                <button type="button" class="tt-btn-sm tt-ai-toggle" id="btn-autotrack" onclick="toggleAutoTrack()" title="Aktifkan/Matikan Pelacakan Foot-Ring Otomatis (15–20 FPS YOLO ONNX / COCO-SSD)">🤖 Auto-Track: OFF</button>
+                <button type="button" class="tt-btn-sm tt-onnx-btn" id="btn-load-onnx" onclick="triggerOnnxModelPicker()" title="Opsional: Pilih file model yolov8n.onnx / yolo11n.onnx lokal">🧠 .ONNX</button>
+                <button type="button" class="tt-btn-sm tt-live-court-toggle" id="btn-live-court" onclick="toggleLiveCourtTracking()" title="Detect-Once & Camera-Motion Lock: Deteksi batas lapangan otomatis & kunci saat kamera statis">🟢 Live AI Lapangan: OFF</button>
+                <button type="button" class="tt-btn-sm" id="btn-calibrate" onclick="toggleCalibrationMode()" title="Klik 4 sudut lapangan pada video untuk kalibrasi manual (override)">📐 Kalibrasi (4 Titik)</button>
                 <span class="tt-mode-indicator live" id="feed-mode-indicator">● LIVE MODE</span>
                 <button type="button" class="tt-btn-sm" onclick="triggerVideoImport()">📁 Import Video</button>
             </div>
@@ -186,6 +190,10 @@
             <button type="button" class="tt-btn-xs" id="btn-draw-pass" onclick="togglePassDrawMode()" title="Klik 2 titik atau pemain untuk menggambar arah operan/lari">✏️ Gambar Arah</button>
             <button type="button" class="tt-btn-xs accent" onclick="captureKeyframe()" title="Simpan posisi token sebagai keyframe di timestamp ini">📌 Keyframe (<span id="keyframe-count">0</span>)</button>
             <button type="button" class="tt-btn-xs" onclick="resetCourtFormation()" title="Kembalikan formasi standar">↺ Formasi</button>
+        </div>
+        <div class="tt-phase-bar" id="tactical-phase-bar" title="Indikator otomatis fase serangan vs bertahan berdasarkan formasi 6m–9m">
+            <span class="tt-phase-dot" id="tactical-phase-dot"></span>
+            <span id="tactical-phase-text">Fase: Menunggu pelacakan aktif</span>
         </div>
 
         <div class="tt-court-wrap" id="court-wrap">

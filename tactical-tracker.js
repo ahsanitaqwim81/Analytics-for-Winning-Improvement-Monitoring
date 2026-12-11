@@ -778,6 +778,18 @@ function handleVideoFileSelect(e) {
     const url = URL.createObjectURL(file);
     const video = document.getElementById('tactical-video');
     currentVideoName = file.name;
+    // Reset transient AI tracks & FPS state for the newly loaded video
+    activeTracks = [];
+    trackBindings = {};
+    tokenTargets = {};
+    liveCourtPoints = [];
+    liveCourtLocked = false;
+    courtAnchorBgSig = null;
+    lastLiveCourtDetectMs = 0;
+    lastCameraMotionCheckMs = 0;
+    lastAutoKeyframeTime = -10;
+    lastDetectionTimestamp = 0;
+    measuredFps = 0;
     video.src = url;
     setTrackerMode('video');
     loadSavedCalibration();
@@ -795,9 +807,17 @@ function bindVideoEvents() {
         renderCalibrationCanvas();
     });
 
+    video.addEventListener('loadeddata', () => {
+        if (trackerState.mode === 'video') {
+            if (liveCourtEnabled) runLiveCourtDetectionFromVideo();
+            if (autoTrackEnabled) runDetectionFrame(true);
+        }
+    });
+
     video.addEventListener('seeked', () => {
-        if (autoTrackEnabled && trackerState.mode === 'video') {
-            runDetectionFrame(true);
+        if (trackerState.mode === 'video') {
+            if (liveCourtEnabled) runLiveCourtDetectionFromVideo();
+            if (autoTrackEnabled) runDetectionFrame(true);
         }
     });
 
@@ -814,6 +834,10 @@ function bindVideoEvents() {
 
     video.addEventListener('play', () => {
         document.getElementById('btn-video-play').textContent = '⏸ Pause';
+        lastDetectionTimestamp = 0;
+        if ((autoTrackEnabled || liveCourtEnabled) && trackerState.mode === 'video') {
+            startTrackingLoop();
+        }
     });
     video.addEventListener('pause', () => {
         document.getElementById('btn-video-play').textContent = '▶ Play';
@@ -1002,7 +1026,11 @@ function openSetPlayModal() {
     const sel = document.getElementById('sp-team');
     sel.options[0].text = trackerState.teamA.name;
     sel.options[1].text = trackerState.teamB.name;
-    if (trackerState.selectedPlayer) sel.value = trackerState.selectedPlayer.team;
+    if (trackerState.selectedPlayer) {
+        sel.value = trackerState.selectedPlayer.team;
+    } else if (currentOffenseTeam === 'A' || currentOffenseTeam === 'B') {
+        sel.value = currentOffenseTeam;
+    }
     document.getElementById('sp-custom').value = '';
     document.getElementById('modal-setplay').style.display = 'flex';
 }
@@ -1426,6 +1454,22 @@ const CALIBRATION_STEP_LABELS = [
 const CALIBRATION_POINT_TAGS = ['1 Gawang Atas', '2 Gawang Bawah', '3 Tengah Bawah', '4 Tengah Atas'];
 
 let cocoModel = null;
+let yoloSession = null;
+let activeAIEngine = 'NONE'; // 'YOLO' | 'COCO-SSD' | 'NONE'
+let customOnnxModelBuffer = null;
+let customOnnxModelName = '';
+let yoloLetterboxCanvas = null;
+let yoloLetterboxCtx = null;
+
+// Browser-only YOLOv8n / YOLO11n ONNX Runtime Web configuration (with graceful COCO-SSD fallback)
+const YOLO_MODEL_CONFIG = {
+    candidatePaths: ['./models/yolov8n.onnx', './models/yolo11n.onnx'],
+    inputSize: 320,
+    confThreshold: 0.34,
+    iouThreshold: 0.45,
+    maxDetections: 22
+};
+
 let isModelLoading = false;
 let autoTrackEnabled = false;
 let autoFollowEnabled = true;
@@ -1439,7 +1483,18 @@ let currentVideoName = 'default';
 let calibrationScope = 'half_top';
 let flipGoalOrientation = false; // In 'full' mode, false = left goal -> Top, true = left goal -> Bottom
 
-let calibrationPoints = []; // [{ u, v }] normalized 0..1 on rendered video (1:FarGoal, 2:NearGoal, 3:NearOpp, 4:FarOpp)
+let calibrationPoints = []; // [{ u, v }] manual 4-point calibration (1:FarGoal, 2:NearGoal, 3:NearOpp, 4:FarOpp)
+let liveCourtEnabled = false;   // [🟢 Live AI Lapangan: ON/OFF]
+let liveCourtPoints = [];       // [{ u, v }] auto-detected & locked/smoothed 4-point court polygon
+let liveCourtLocked = false;    // Detect-Once & Lock flag: locks homography while camera is static
+let courtAnchorBgSig = null;    // Downscaled arena perimeter luminance signature for camera-motion check
+let lastLiveCourtDetectMs = 0;
+let lastCameraMotionCheckMs = 0;
+const LIVE_COURT_INTERVAL_MS = 500;
+const CAMERA_MOTION_CHECK_MS = 1000; // Lightweight ~1s background shift check
+const CAMERA_PAN_THRESHOLD = 16.0;   // Mean perimeter luminance shift indicating genuine camera pan/shake
+const CAMERA_LOCK_THRESHOLD = 10.0;  // Re-lock threshold once camera stabilizes
+
 let homographyMatrix = null;    // Video (u, v) -> Vertical Court (X, Y)
 let invHomographyMatrix = null; // Vertical Court (X, Y) -> Video (u, v) for floor grid overlay
 
@@ -1450,20 +1505,26 @@ let isDetecting = false;
 let animFrameId = null;
 
 let nextTrackSeq = 1;
-let activeTracks = []; // [{ trackId, bbox, smoothBbox, cx, cy, dominantRgb, suggestedTeam, missedFrames }]
-let trackBindings = {}; // { [trackId]: { team: 'A'|'B', nomor: '...', manual: bool, auto: bool } }
+let activeTracks = []; // [{ trackId, bbox, smoothBbox, kf, footU, footV, rgb, hsv, suggestedTeam, isReferee, gkCreaseFrames, missedFrames }]
+let trackBindings = {}; // { [trackId]: { team: 'A'|'B', nomor: '...', manual: bool, auto: bool, gkLock?: bool } }
 let activeBindTrackId = null;
 
-// Auto-assign + continuous court render state
-const AUTO_RELEASE_MISSED_FRAMES = 8;   // ~0.7s at ~12 FPS: release auto-assignment, keep last position
+// Auto-assign + Handball domain + continuous court render state
+const MIN_CONFIRM_HITS = 2;             // Fast 2-frame track confirmation at 15–20 FPS
+const AUTO_RELEASE_MISSED_FRAMES = 10;  // 10-frame occlusion coasting window (~0.55s at ~18 FPS)
 const MANUAL_DRAG_LOCK_MS = 4000;       // After manual drag, block auto-follow/auto-assign for this player
-const COURT_LERP_PER_60FPS = 0.22;      // Token glide factor per 60fps frame (frame-rate independent)
-const NEUTRAL_COLOR_OUTLIER_DIST = 120; // RGB distance beyond which a person is treated as neutral (referee etc.)
+const COURT_LERP_PER_60FPS = 0.25;      // Smooth 60 FPS token glide factor
+const HSV_REFEREE_THRESHOLD = 0.40;     // HSV Hue+Sat distance beyond which torso color is UNASSIGNED / REFEREE
+const MAX_COURT_PLAYERS_PER_TEAM = 7;   // Strict 7v7 court cap per team
+let currentOffenseTeam = null;          // 'A' | 'B' | null live tactical phase
+let phaseVoteSide = null;
+let phaseVoteStreak = 0;
 let tokenTargets = {};      // { 'A_7': { x, y } } target court coords; tokens lerp toward these
 let manualLockUntil = {};   // { 'A_7': perfMs } manual drag override lock
 let lastCourtRenderTs = 0;
 let lastAutoKeyframeTime = -10;
 let lastDetectionTimestamp = 0;
+let lastDetectionStartMs = 0;
 let measuredFps = 0;
 let hoveredTrackId = null;
 
@@ -1580,14 +1641,38 @@ function getCalibrationDstCorners(srcPts) {
     ];
 }
 
-function rebuildHomographyMatrices() {
+// Active 4-point court polygon: Manual calibration overrides when calibrating or when Live AI Court is OFF;
+// Live AI Court polygon drives perspective mapping dynamically when Live AI Lapangan is ON.
+function getActiveCourtPolygon() {
+    if (calibrationMode) return calibrationPoints;
+    if (liveCourtEnabled && Array.isArray(liveCourtPoints) && liveCourtPoints.length === 4) {
+        return liveCourtPoints;
+    }
     if (Array.isArray(calibrationPoints) && calibrationPoints.length === 4) {
-        const dst = getCalibrationDstCorners(calibrationPoints);
-        homographyMatrix = computeHomography(calibrationPoints, dst);
-        invHomographyMatrix = computeHomography(
-            dst.map(p => ({ u: p.x, v: p.y })),
-            calibrationPoints.map(p => ({ x: p.u, y: p.v }))
-        );
+        return calibrationPoints;
+    }
+    return [];
+}
+
+function isValidQuad(pts) {
+    if (!Array.isArray(pts) || pts.length !== 4) return false;
+    for (let i = 0; i < 4; i++) {
+        if (!pts[i] || !Number.isFinite(pts[i].u) || !Number.isFinite(pts[i].v)) return false;
+    }
+    return Math.abs(polygonSignedArea2(pts)) > 0.015;
+}
+
+function rebuildHomographyMatrices() {
+    const activePts = getActiveCourtPolygon();
+    if (isValidQuad(activePts)) {
+        const dst = getCalibrationDstCorners(activePts);
+        homographyMatrix = computeHomography(activePts, dst);
+        invHomographyMatrix = homographyMatrix
+            ? computeHomography(
+                dst.map(p => ({ u: p.x, v: p.y })),
+                activePts.map(p => ({ x: p.u, y: p.v }))
+            )
+            : null;
     } else {
         homographyMatrix = null;
         invHomographyMatrix = null;
@@ -1749,6 +1834,16 @@ function toggleCalibrationMode() {
         return;
     }
     calibrationMode = !calibrationMode;
+    // Manual calibration acts as an instant override over Live AI Court
+    if (calibrationMode && liveCourtEnabled) {
+        liveCourtEnabled = false;
+        const lcBtn = document.getElementById('btn-live-court');
+        if (lcBtn) {
+            lcBtn.classList.remove('active');
+            lcBtn.textContent = '🟢 Live AI Lapangan: OFF';
+        }
+    }
+
     const btn = document.getElementById('btn-calibrate');
     const canvas = document.getElementById('ai-overlay-canvas');
     const banner = document.getElementById('calibration-banner');
@@ -1757,6 +1852,7 @@ function toggleCalibrationMode() {
     canvas.classList.toggle('calibrating', calibrationMode);
     banner.style.display = calibrationMode ? 'flex' : 'none';
 
+    rebuildHomographyMatrices();
     updateGoalOrientationUI();
     if (calibrationMode && calibrationPoints.length === 4) {
         document.getElementById('calibration-step-text').textContent = '✅ 4 Titik Aktif — cek garis 6m/9m atau klik Reset untuk ulang';
@@ -1764,6 +1860,324 @@ function toggleCalibrationMode() {
         updateCalibrationBannerText();
     }
     renderCalibrationCanvas();
+}
+
+// ============================================================
+// SMART COURT CALIBRATION (DETECT-ONCE & CAMERA-MOTION LOCK)
+// ============================================================
+function updateLiveCourtButtonUI() {
+    const btn = document.getElementById('btn-live-court');
+    if (!btn) return;
+    btn.classList.toggle('active', liveCourtEnabled);
+    if (!liveCourtEnabled) {
+        btn.textContent = '🟢 Live AI Lapangan: OFF';
+    } else if (liveCourtLocked && liveCourtPoints.length === 4) {
+        btn.textContent = '🟢 AI Lapangan: LOCKED 🔒';
+    } else {
+        btn.textContent = '🟢 AI Lapangan: DETECTING...';
+    }
+}
+
+function toggleLiveCourtTracking() {
+    if (trackerState.mode !== 'video') {
+        showToast('Import video (.MP4) terlebih dahulu untuk Live AI Lapangan');
+        return;
+    }
+    liveCourtEnabled = !liveCourtEnabled;
+
+    if (liveCourtEnabled) {
+        if (calibrationMode) {
+            calibrationMode = false;
+            document.getElementById('btn-calibrate')?.classList.remove('active');
+            document.getElementById('ai-overlay-canvas')?.classList.remove('calibrating');
+            const banner = document.getElementById('calibration-banner');
+            if (banner) banner.style.display = 'none';
+        }
+        liveCourtLocked = false;
+        courtAnchorBgSig = null;
+        runLiveCourtDetectionFromVideo(true);
+        updateLiveCourtButtonUI();
+        startTrackingLoop();
+        showToast(liveCourtLocked
+            ? '🟢 AI Lapangan terdeteksi & DIKUNCI (0 jitter selama kamera statis)'
+            : '🟢 Live AI Lapangan aktif: Mendeteksi batas lapangan...');
+    } else {
+        liveCourtLocked = false;
+        courtAnchorBgSig = null;
+        updateLiveCourtButtonUI();
+        if (!autoTrackEnabled) stopTrackingLoop();
+        rebuildHomographyMatrices();
+        renderAIOverlayCanvas();
+        showToast('Live AI Lapangan dinonaktifkan');
+    }
+}
+
+// Sample static arena perimeter/stands background (outside active player floor) for camera-motion check
+function sampleArenaBackgroundSignature(imgData, w, h) {
+    if (!imgData || w < 64 || h < 64) return null;
+    const sig = [];
+    // Top arena stands / banners band (y: 2%..18%) + far left/right perimeter strips where players rarely occlude all cells
+    const cols = 16;
+    const rowsTop = 4;
+    for (let r = 0; r < rowsTop; r++) {
+        const py = Math.min(h - 1, Math.max(0, Math.floor((0.03 + 0.04 * r) * h)));
+        for (let c = 0; c < cols; c++) {
+            const px = Math.min(w - 1, Math.max(0, Math.floor(((c + 0.5) / cols) * w)));
+            const idx = (py * w + px) * 4;
+            sig.push(0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]);
+        }
+    }
+    // Bottom & side perimeter anchor points
+    for (let c = 0; c < cols; c++) {
+        const px = Math.min(w - 1, Math.max(0, Math.floor(((c + 0.5) / cols) * w)));
+        const py = Math.min(h - 1, Math.floor(h * 0.95));
+        const idx = (py * w + px) * 4;
+        sig.push(0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]);
+    }
+    return sig;
+}
+
+// Robust trimmed-mean absolute luminance difference so 1-2 people walking near edge don't trigger false camera pan
+function computeArenaCameraShift(sigA, sigB) {
+    if (!Array.isArray(sigA) || !Array.isArray(sigB) || sigA.length !== sigB.length || !sigA.length) return 0;
+    const diffs = [];
+    for (let i = 0; i < sigA.length; i++) {
+        const d = Math.abs(sigA[i] - sigB[i]);
+        if (Number.isFinite(d)) diffs.push(d);
+    }
+    if (!diffs.length) return 0;
+    diffs.sort((a, b) => a - b);
+    // Trim top 15% outliers (local foreground motion) and average middle/lower 85% global background
+    const keepN = Math.max(1, Math.floor(diffs.length * 0.85));
+    let sum = 0;
+    for (let i = 0; i < keepN; i++) sum += diffs[i];
+    return sum / keepN;
+}
+
+function runLiveCourtDetectionFromVideo(forceRecalibrate = false) {
+    try {
+        const video = document.getElementById('tactical-video');
+        if (!video || video.readyState < 2 || !offscreenCanvas || !offscreenCtx) return false;
+        const targetW = DETECTION_CANVAS_W;
+        const ratio = (video.videoHeight || 270) / (video.videoWidth || 480);
+        const targetH = Math.max(140, Math.round(targetW * ratio));
+        if (offscreenCanvas.width !== targetW) offscreenCanvas.width = targetW;
+        if (offscreenCanvas.height !== targetH) offscreenCanvas.height = targetH;
+        offscreenCtx.drawImage(video, 0, 0, targetW, targetH);
+        const ok = updateLiveCourtFromOffscreen(offscreenCtx, targetW, targetH, forceRecalibrate);
+        updateLiveCourtButtonUI();
+        renderAIOverlayCanvas();
+        return ok;
+    } catch (err) {
+        console.warn('[AWIM Live Court] Gagal membaca frame video:', err);
+        return false;
+    }
+}
+
+function medianOfSorted(arr) {
+    if (!arr.length) return 0;
+    const mid = arr.length >> 1;
+    return (arr.length & 1) ? arr[mid] : (arr[mid - 1] + arr[mid]) * 0.5;
+}
+
+function updateLiveCourtFromOffscreen(ctx, w, h, forceRecalibrate = false) {
+    if (!ctx || w < 64 || h < 64) return false;
+    let imgData;
+    try {
+        imgData = ctx.getImageData(0, 0, w, h).data;
+    } catch (e) {
+        return false;
+    }
+    if (!imgData || imgData.length < w * h * 4) return false;
+
+    const currentBgSig = sampleArenaBackgroundSignature(imgData, w, h);
+
+    // Detect-Once & Lock guard: if homography is already locked and not forced, check ~1s camera motion!
+    if (liveCourtLocked && !forceRecalibrate && liveCourtPoints.length === 4 && courtAnchorBgSig) {
+        const camShift = computeArenaCameraShift(courtAnchorBgSig, currentBgSig);
+        if (camShift < CAMERA_PAN_THRESHOLD) {
+            // Static camera -> keep homography 100% locked (zero tactical map jitter!)
+            return true;
+        }
+        // Genuine camera pan / shake detected -> unlock for smooth recalibration!
+        liveCourtLocked = false;
+        updateLiveCourtButtonUI();
+    }
+
+    // 1. Sample central playing floor seed patch to estimate dominant court floor RGB
+    const rs = [], gs = [], bs = [];
+    const x0 = Math.floor(w * 0.26), x1 = Math.floor(w * 0.74);
+    const y0 = Math.floor(h * 0.40), y1 = Math.floor(h * 0.80);
+    for (let y = y0; y <= y1; y += 4) {
+        for (let x = x0; x <= x1; x += 4) {
+            const idx = (y * w + x) * 4;
+            const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (lum < 20 || lum > 235) continue; // skip black borders & bright white paint lines
+            rs.push(r); gs.push(g); bs.push(b);
+        }
+    }
+    if (rs.length < 24) return false;
+    rs.sort((a, b) => a - b);
+    gs.sort((a, b) => a - b);
+    bs.sort((a, b) => a - b);
+    const floorR = medianOfSorted(rs);
+    const floorG = medianOfSorted(gs);
+    const floorB = medianOfSorted(bs);
+
+    const dists = [];
+    for (let y = y0; y <= y1; y += 6) {
+        for (let x = x0; x <= x1; x += 6) {
+            const idx = (y * w + x) * 4;
+            dists.push(Math.hypot(imgData[idx] - floorR, imgData[idx + 1] - floorG, imgData[idx + 2] - floorB));
+        }
+    }
+    dists.sort((a, b) => a - b);
+    const mad = medianOfSorted(dists);
+    const floorTol = Math.max(38, Math.min(72, mad * 2.3 + 26));
+
+    const isFloorAt = (px, py) => {
+        const idx = (py * w + px) * 4;
+        const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
+        return Math.hypot(r - floorR, g - floorG, b - floorB) <= floorTol;
+    };
+    const isBrightLineAt = (px, py) => {
+        const idx = (py * w + px) * 4;
+        const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
+        const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+        return (0.299 * r + 0.587 * g + 0.114 * b) >= 178 && (mx - mn) <= 62;
+    };
+
+    // 2. Scan 16 vertical strips to locate Far Sideline (top) & Near Sideline (bottom)
+    const numStrips = 16;
+    const topPts = [], botPts = [];
+    const scanYMin = Math.floor(h * 0.14);
+    const scanYMax = Math.floor(h * 0.96);
+
+    for (let s = 0; s < numStrips; s++) {
+        const u = 0.05 + (0.90 * (s + 0.5)) / numStrips;
+        const px = Math.min(w - 2, Math.max(1, Math.round(u * w)));
+        let firstFloorY = -1, lastFloorY = -1;
+
+        for (let py = scanYMin; py <= scanYMax - 6; py += 2) {
+            let hits = 0;
+            for (let k = 0; k < 6; k += 2) {
+                if (isFloorAt(px, py + k)) hits++;
+            }
+            if (hits >= 2) {
+                if (firstFloorY < 0) firstFloorY = py;
+                lastFloorY = py + 4;
+            }
+        }
+        if (firstFloorY > 0 && lastFloorY > firstFloorY && (lastFloorY - firstFloorY) >= h * 0.24) {
+            // Snap to bright white sideline paint near floor edge if present
+            for (let dy = -5; dy <= 5; dy++) {
+                const ty = Math.max(1, Math.min(h - 2, firstFloorY + dy));
+                if (isBrightLineAt(px, ty)) { firstFloorY = ty; break; }
+            }
+            for (let dy = 5; dy >= -5; dy--) {
+                const by = Math.max(1, Math.min(h - 2, lastFloorY + dy));
+                if (isBrightLineAt(px, by)) { lastFloorY = by; break; }
+            }
+            topPts.push({ u, v: firstFloorY / h });
+            botPts.push({ u, v: lastFloorY / h });
+        }
+    }
+    if (topPts.length < 5) return false;
+
+    const fitLineUV = (pts, maxSlope = 0.18) => {
+        const mid = pts.length >> 1;
+        const leftV = medianOfSorted(pts.slice(0, mid).map(p => p.v).sort((a, b) => a - b));
+        const rightV = medianOfSorted(pts.slice(mid).map(p => p.v).sort((a, b) => a - b));
+        const leftU = pts[mid >> 1].u;
+        const rightU = pts[mid + ((pts.length - mid) >> 1)].u;
+        const rawSlope = (rightU > leftU) ? (rightV - leftV) / (rightU - leftU) : 0;
+        const slope = Math.max(-maxSlope, Math.min(maxSlope, rawSlope));
+        const vCenter = (leftV + rightV) * 0.5;
+        const uCenter = (leftU + rightU) * 0.5;
+        const v0 = vCenter - slope * uCenter;
+        return u => Math.max(0.04, Math.min(0.98, v0 + slope * u));
+    };
+
+    const vFarFn = fitLineUV(topPts, 0.18);
+    const vNearFn = fitLineUV(botPts, 0.18);
+
+    // 3. Scan horizontal chords across court depth to locate Left (Goal) & Right (Midline/Opposite) edges
+    const leftUs = [], rightUs = [];
+    const numChords = 10;
+    for (let c = 0; c < numChords; c++) {
+        const t = 0.10 + (0.80 * c) / (numChords - 1);
+        const vMid = vFarFn(0.5) * (1 - t) + vNearFn(0.5) * t;
+        const py = Math.max(2, Math.min(h - 3, Math.round(vMid * h)));
+
+        // Left edge scan (u = 0.01 .. 0.44)
+        let uL = 0.03;
+        for (let px = Math.floor(w * 0.01); px <= Math.floor(w * 0.44); px += 2) {
+            if (isFloorAt(px, py) && isFloorAt(Math.min(w - 1, px + 3), py)) {
+                uL = px / w;
+                for (let dx = -4; dx <= 6; dx++) {
+                    const lx = Math.max(1, Math.min(w - 2, px + dx));
+                    if (isBrightLineAt(lx, py)) { uL = lx / w; break; }
+                }
+                break;
+            }
+        }
+        // Right edge scan (u = 0.99 .. 0.56)
+        let uR = 0.97;
+        for (let px = Math.floor(w * 0.99); px >= Math.floor(w * 0.56); px -= 2) {
+            if (isFloorAt(px, py) && isFloorAt(Math.max(0, px - 3), py)) {
+                uR = px / w;
+                for (let dx = 4; dx >= -6; dx--) {
+                    const rx = Math.max(1, Math.min(w - 2, px + dx));
+                    if (isBrightLineAt(rx, py)) { uR = rx / w; break; }
+                }
+                break;
+            }
+        }
+        leftUs.push({ t, u: uL });
+        rightUs.push({ t, u: uR });
+    }
+
+    const halfC = numChords >> 1;
+    let uFarLeft   = medianOfSorted(leftUs.slice(0, halfC).map(p => p.u).sort((a, b) => a - b));
+    let uNearLeft  = medianOfSorted(leftUs.slice(halfC).map(p => p.u).sort((a, b) => a - b));
+    let uFarRight  = medianOfSorted(rightUs.slice(0, halfC).map(p => p.u).sort((a, b) => a - b));
+    let uNearRight = medianOfSorted(rightUs.slice(halfC).map(p => p.u).sort((a, b) => a - b));
+
+    // Enforce perspective sanity so quad never collapses
+    if (uFarRight - uFarLeft < 0.36) { uFarLeft = Math.min(uFarLeft, 0.16); uFarRight = Math.max(uFarRight, 0.84); }
+    if (uNearRight - uNearLeft < 0.44) { uNearLeft = Math.min(uNearLeft, 0.06); uNearRight = Math.max(uNearRight, 0.94); }
+
+    const rawQuad = [
+        { u: uFarLeft,   v: vFarFn(uFarLeft)   }, // 1: Far Goal Corner
+        { u: uNearLeft,  v: vNearFn(uNearLeft) }, // 2: Near Goal Corner
+        { u: uNearRight, v: vNearFn(uNearRight) }, // 3: Near Midline/Opposite
+        { u: uFarRight,  v: vFarFn(uFarRight)  }  // 4: Far Midline/Opposite
+    ];
+    if (!isValidQuad(rawQuad)) return false;
+
+    // 4. Detect-Once & Lock OR smooth EMA glide during active camera pan
+    if (forceRecalibrate || liveCourtPoints.length !== 4) {
+        liveCourtPoints = rawQuad;
+        liveCourtLocked = true;
+        courtAnchorBgSig = currentBgSig;
+    } else {
+        const sAlpha = 0.35;
+        liveCourtPoints = liveCourtPoints.map((prev, i) => ({
+            u: prev.u + (rawQuad[i].u - prev.u) * sAlpha,
+            v: prev.v + (rawQuad[i].v - prev.v) * sAlpha
+        }));
+        // Re-lock once camera settles around the new view
+        const settleShift = courtAnchorBgSig ? computeArenaCameraShift(courtAnchorBgSig, currentBgSig) : 999;
+        courtAnchorBgSig = currentBgSig;
+        if (settleShift <= CAMERA_LOCK_THRESHOLD) {
+            liveCourtLocked = true;
+        }
+    }
+
+    updateLiveCourtButtonUI();
+    rebuildHomographyMatrices();
+    return true;
 }
 
 function resetCalibration() {
@@ -1850,7 +2264,7 @@ function findTrackAtClientPoint(clientX, clientY) {
     let best = null;
     let bestDist = 23; // hit radius in px around foot-ring & vertical pointer stick
     activeTracks.forEach(tr => {
-        if (tr.missedFrames > 3 || (tr.hits || 0) < 3) return;
+        if (tr.missedFrames > 3 || (tr.hits || 0) < MIN_CONFIRM_HITS) return;
         const { fx, fy, radX, badgeY } = getTrackStickMetrics(tr, vRect);
         const clampedY = Math.max(badgeY - 6, Math.min(fy + 4, py));
         const dx = (px - fx) / Math.max(1, radX / 14);
@@ -1965,11 +2379,14 @@ function drawCalibratedGoalZone(ctx, isTopGoal, vRect, alphaMul) {
 
 function drawCalibratedCourtGrid(ctx, vRect) {
     const { rx, ry, rw, rh } = vRect;
-    const ptsPx = calibrationPoints.map(p => ({ x: rx + p.u * rw, y: ry + p.v * rh }));
-    const alphaMul = calibrationMode ? 1.25 : 0.72;
+    const activePts = getActiveCourtPolygon();
+    const isLivePoly = !calibrationMode && liveCourtEnabled && liveCourtPoints.length === 4;
+    const ptsPx = activePts.map(p => ({ x: rx + p.u * rw, y: ry + p.v * rh }));
+    const alphaMul = calibrationMode ? 1.25 : (isLivePoly ? 0.85 : 0.72);
 
     // If < 4 points clicked so far, draw in-progress polygon & numbered handles
-    if (calibrationPoints.length < 4 || !invHomographyMatrix) {
+    if (activePts.length < 4 || !invHomographyMatrix) {
+        if (!ptsPx.length) return;
         ctx.save();
         ctx.strokeStyle = '#F59E0B';
         ctx.lineWidth = 2.0;
@@ -1993,20 +2410,33 @@ function drawCalibratedCourtGrid(ctx, vRect) {
         return;
     }
 
-    // Full 4-point calibrated perspective court & goal alignment grid
+    // Full 4-point calibrated / live-detected perspective court & goal alignment grid
     ctx.save();
     const yMin = calibrationScope === 'half_bottom' ? 280 : 10;
     const yMax = calibrationScope === 'half_top' ? 280 : 550;
 
-    // Outer calibrated court boundary
-    ctx.globalAlpha = 0.36 * alphaMul;
-    ctx.strokeStyle = '#38BDF8';
-    ctx.lineWidth = 1.3;
-    if (ctx.setLineDash) ctx.setLineDash([]);
+    // Outer calibrated / live-detected court boundary
+    ctx.globalAlpha = (isLivePoly ? 0.52 : 0.36) * alphaMul;
+    ctx.strokeStyle = isLivePoly ? '#22C55E' : '#38BDF8';
+    ctx.lineWidth = isLivePoly ? 1.7 : 1.3;
+    if (ctx.setLineDash) ctx.setLineDash(isLivePoly ? [8, 4] : []);
     strokeProjectedPolyline(ctx, [
         { x: 10, y: yMin }, { x: 290, y: yMin },
         { x: 290, y: yMax }, { x: 10, y: yMax }
     ], vRect, true);
+
+    if (isLivePoly && ptsPx[0]) {
+        if (ctx.setLineDash) ctx.setLineDash([]);
+        ctx.globalAlpha = 0.88;
+        ctx.fillStyle = 'rgba(11, 27, 43, 0.88)';
+        const badgeTxt = liveCourtLocked ? '🟢 AI COURT 🔒 LOCKED' : '🟢 AI COURT (PANNING)';
+        ctx.fillRect(ptsPx[0].x + 4, Math.max(6, ptsPx[0].y - 18), 118, 14);
+        ctx.fillStyle = liveCourtLocked ? '#86EFAC' : '#FDE047';
+        ctx.font = '700 9.5px Barlow, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeTxt, ptsPx[0].x + 8, Math.max(13, ptsPx[0].y - 11));
+    }
 
     // Subtle longitudinal center axis guide (X = 150) for goal-to-midline symmetry check
     ctx.globalAlpha = 0.22 * alphaMul;
@@ -2090,14 +2520,15 @@ function renderAIOverlayCanvas() {
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, cw, ch);
 
-    const showCalib = calibrationPoints.length > 0 && (calibrationMode || (autoTrackEnabled && trackerState.mode === 'video'));
+    const activeCourtPts = getActiveCourtPolygon();
+    const showCalib = activeCourtPts.length > 0 && (calibrationMode || ((autoTrackEnabled || liveCourtEnabled) && trackerState.mode === 'video'));
     const showTracks = autoTrackEnabled && trackerState.mode === 'video';
     if (!showCalib && !showTracks) return;
 
     const vRect = getRenderedVideoRect();
     const { rw, rh } = vRect;
 
-    // 1. Calibrated perspective court / 6m / 9m alignment grid overlay
+    // 1. Calibrated / Live-AI perspective court / 6m / 9m alignment grid overlay
     if (showCalib) {
         drawCalibratedCourtGrid(ctx, vRect);
     }
@@ -2111,18 +2542,19 @@ function renderAIOverlayCanvas() {
     ctx.textBaseline = 'middle';
 
     activeTracks.forEach(tr => {
-        if (tr.missedFrames > 3 || (tr.hits || 0) < 3) return;
+        if (tr.missedFrames > 3 || (tr.hits || 0) < MIN_CONFIRM_HITS) return;
         const bound = trackBindings[tr.trackId];
         const isHovered = hoveredTrackId === tr.trackId;
         const { fx, fy, radX, radY, stemLen, badgeY } = getTrackStickMetrics(tr, vRect);
-        if (!Number.isFinite(fx) || !Number.isFinite(fy)) return;
+        if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(radX) || !Number.isFinite(radY) || radX <= 0 || radY <= 0) return;
 
-        const teamSide = bound ? bound.team : (tr.autoTeam || tr.suggestedTeam || null);
+        const isRef = !bound && Boolean(tr.isReferee);
+        const teamSide = bound ? bound.team : (isRef ? null : (tr.autoTeam || tr.suggestedTeam || null));
         const baseColor = teamSide === 'A'
             ? (trackerState.teamA.color || '#14B8A6')
             : teamSide === 'B'
                 ? (trackerState.teamB.color || '#F59E0B')
-                : '#38BDF8';
+                : (isRef ? '#94A3B8' : '#38BDF8');
         const ringColor = isHovered ? '#FFFFFF' : baseColor;
 
         // (a) Ground Foot-Ring at bottom-center foot contact point
@@ -2186,8 +2618,8 @@ function renderAIOverlayCanvas() {
 
         // (d) Compact jersey / track badge at top of stick
         const label = bound
-            ? (bound.manual ? `🔒#${bound.nomor}` : `#${bound.nomor}`)
-            : tr.trackId;
+            ? (bound.manual ? `🔒#${bound.nomor}` : (bound.gkLock ? `🧤#${bound.nomor}` : `#${bound.nomor}`))
+            : (isRef ? 'REF' : tr.trackId);
         const padX = 5;
         const textW = ctx.measureText(label).width;
         const pillW = Math.max(20, textW + padX * 2);
@@ -2217,13 +2649,15 @@ function renderAIOverlayCanvas() {
     ctx.restore();
 }
 
-// Solve 8x8 homography system using Gaussian elimination
+// Solve 8x8 homography system using Gaussian elimination with finite validation
 function computeHomography(srcPts, dstPts) {
+    if (!Array.isArray(srcPts) || !Array.isArray(dstPts) || srcPts.length !== 4 || dstPts.length !== 4) return null;
     const A = [];
     const b = [];
     for (let i = 0; i < 4; i++) {
-        const { u: x, v: y } = srcPts[i];
-        const { x: X, y: Y } = dstPts[i];
+        const x = srcPts[i]?.u, y = srcPts[i]?.v;
+        const X = dstPts[i]?.x, Y = dstPts[i]?.y;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(X) || !Number.isFinite(Y)) return null;
         A.push([x, y, 1, 0, 0, 0, -x * X, -y * X]);
         b.push(X);
         A.push([0, 0, 0, x, y, 1, -x * Y, -y * Y]);
@@ -2240,7 +2674,7 @@ function computeHomography(srcPts, dstPts) {
         [b[col], b[maxRow]] = [b[maxRow], b[col]];
 
         const pivot = A[col][col];
-        if (Math.abs(pivot) < 1e-10) return null;
+        if (!Number.isFinite(pivot) || Math.abs(pivot) < 1e-9) return null;
 
         for (let r = col + 1; r < n; r++) {
             const factor = A[r][col] / pivot;
@@ -2257,7 +2691,9 @@ function computeHomography(srcPts, dstPts) {
         for (let c = r + 1; c < n; c++) {
             sum -= A[r][c] * h[c];
         }
-        h[r] = sum / A[r][r];
+        const val = sum / A[r][r];
+        if (!Number.isFinite(val)) return null;
+        h[r] = val;
     }
     h.push(1);
     return h;
@@ -2360,62 +2796,289 @@ function colorDist(a, b) {
     return Math.hypot(a.r - b.r, a.g - b.g, a.b - b.b);
 }
 
-// Split confirmed tracks into 2 jersey-color clusters and map clusters to Team A / Team B.
-// Sets tr.autoTeam = 'A' | 'B' | null (neutral outlier, e.g. referee). Returns true if clustering ran.
+// ============================================================
+// SHADOW-RESISTANT HSV JERSEY CLASSIFICATION
+// ============================================================
+function rgbToHsv(r, g, b) {
+    const rn = Math.max(0, Math.min(255, r)) / 255;
+    const gn = Math.max(0, Math.min(255, g)) / 255;
+    const bn = Math.max(0, Math.min(255, b)) / 255;
+    const max = Math.max(rn, gn, bn);
+    const min = Math.min(rn, gn, bn);
+    const d = max - min;
+    let h = 0;
+    if (d > 1e-6) {
+        if (max === rn) h = ((gn - bn) / d) % 6;
+        else if (max === gn) h = (bn - rn) / d + 2;
+        else h = (rn - gn) / d + 4;
+        h *= 60;
+        if (h < 0) h += 360;
+    }
+    const s = max <= 1e-6 ? 0 : d / max;
+    const v = max;
+    return { h, s, v };
+}
+
+function hexToHsv(hex) {
+    const rgb = hexToRgb(hex);
+    return rgbToHsv(rgb.r, rgb.g, rgb.b);
+}
+
+// Shadow-invariant HSV distance: emphasizes circular Hue + Saturation while ignoring indoor arena Value (brightness/shadow) shifts
+function hsvJerseyDistance(a, b) {
+    if (!a || !b) return 1.0;
+    const lowSatA = a.s < 0.16;
+    const lowSatB = b.s < 0.16;
+    const dSat = Math.abs(a.s - b.s);
+    const dVal = Math.abs(a.v - b.v);
+
+    // Achromatic jerseys (white/grey/black kits): compare Saturation + moderated Value
+    if (lowSatA && lowSatB) {
+        return dSat * 0.65 + dVal * 0.45;
+    }
+    if (lowSatA !== lowSatB) {
+        return Math.min(1.2, 0.42 + dSat * 0.70 + dVal * 0.15);
+    }
+
+    // Chromatic jerseys: circular Hue normalized over 90° (so distinct hues like Crimson 345° vs Amber 38° = 53° -> 0.59!)
+    // Value weight is tiny (0.05) so deep arena shadows (55%+ darker V) stay locked to the same team!
+    const rawDiff = Math.abs(a.h - b.h);
+    const circDeg = Math.min(rawDiff, 360 - rawDiff);
+    const dHue = Math.min(1.0, circDeg / 90);
+    return dHue * 0.75 + dSat * 0.20 + dVal * 0.05;
+}
+
+function classifyJerseyTeamHSV(hsv) {
+    if (!hsv) return { team: null, isReferee: true, minDist: 1, distA: 1, distB: 1 };
+    const hsvA = hexToHsv(trackerState.teamA.color);
+    const hsvB = hexToHsv(trackerState.teamB.color);
+    const distA = hsvJerseyDistance(hsv, hsvA);
+    const distB = hsvJerseyDistance(hsv, hsvB);
+    const minDist = Math.min(distA, distB);
+    if (minDist > HSV_REFEREE_THRESHOLD) {
+        return { team: null, isReferee: true, minDist, distA, distB };
+    }
+    return { team: distA <= distB ? 'A' : 'B', isReferee: false, minDist, distA, distB };
+}
+
+// Density-medoid 2-cluster HSV jersey classifier (immune to lone referee / contrasting-GK outliers)
 function classifyTracksByJerseyClusters(tracks) {
     tracks.forEach(tr => { tr.autoTeam = undefined; });
-    const samples = tracks.filter(tr => tr.rgb);
-    if (samples.length < 4) return false;
+    // Exclude goalkeepers inside 6m crease & clear HSV referee outliers from distorting outfield team medoids
+    const samples = tracks.filter(tr => tr.hsv && !(tr.isContrastingInCrease) && !tr.isReferee);
+    if (samples.length < 4) {
+        tracks.forEach(tr => {
+            if (tr.isReferee) tr.autoTeam = null;
+            else if (tr.suggestedTeam) tr.autoTeam = tr.suggestedTeam;
+        });
+        return false;
+    }
 
-    const lum = c => 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-    const sorted = [...samples].sort((a, b) => lum(a.rgb) - lum(b.rgb));
-    let centers = [{ ...sorted[0].rgb }, { ...sorted[sorted.length - 1].rgb }];
-    if (colorDist(centers[0], centers[1]) < 25) return false; // no meaningful color split
+    // Seed medoid 0 = densest HSV neighborhood; medoid 1 = densest point distinct from medoid 0
+    let seed0 = 0, bestNeighbors0 = -1;
+    for (let i = 0; i < samples.length; i++) {
+        let nb = 0;
+        for (let j = 0; j < samples.length; j++) {
+            if (hsvJerseyDistance(samples[i].hsv, samples[j].hsv) <= 0.28) nb++;
+        }
+        if (nb > bestNeighbors0) { bestNeighbors0 = nb; seed0 = i; }
+    }
+    let seed1 = -1, bestScore1 = -1;
+    for (let i = 0; i < samples.length; i++) {
+        const sep = hsvJerseyDistance(samples[i].hsv, samples[seed0].hsv);
+        if (sep < 0.22) continue;
+        let nb = 0;
+        for (let j = 0; j < samples.length; j++) {
+            if (hsvJerseyDistance(samples[i].hsv, samples[j].hsv) <= 0.28) nb++;
+        }
+        const sc = nb * sep;
+        if (sc > bestScore1) { bestScore1 = sc; seed1 = i; }
+    }
+    if (seed1 < 0) {
+        tracks.forEach(tr => {
+            tr.autoTeam = tr.isReferee ? null : (tr.suggestedTeam || null);
+        });
+        return false;
+    }
 
+    let centers = [{ ...samples[seed0].hsv }, { ...samples[seed1].hsv }];
     let labels = new Array(samples.length).fill(0);
-    for (let iter = 0; iter < 6; iter++) {
-        labels = samples.map(tr => (colorDist(tr.rgb, centers[0]) <= colorDist(tr.rgb, centers[1]) ? 0 : 1));
+
+    for (let iter = 0; iter < 5; iter++) {
+        labels = samples.map(tr =>
+            hsvJerseyDistance(tr.hsv, centers[0]) <= hsvJerseyDistance(tr.hsv, centers[1]) ? 0 : 1
+        );
         [0, 1].forEach(k => {
-            const members = samples.filter((_, i) => labels[i] === k);
+            const members = samples.filter((_, idx) => labels[idx] === k);
             if (!members.length) return;
+            let sinSum = 0, cosSum = 0, sSum = 0, vSum = 0;
+            members.forEach(m => {
+                const rad = (m.hsv.h * Math.PI) / 180;
+                sinSum += Math.sin(rad);
+                cosSum += Math.cos(rad);
+                sSum += m.hsv.s;
+                vSum += m.hsv.v;
+            });
+            let meanH = (Math.atan2(sinSum / members.length, cosSum / members.length) * 180) / Math.PI;
+            if (meanH < 0) meanH += 360;
             centers[k] = {
-                r: members.reduce((s, m) => s + m.rgb.r, 0) / members.length,
-                g: members.reduce((s, m) => s + m.rgb.g, 0) / members.length,
-                b: members.reduce((s, m) => s + m.rgb.b, 0) / members.length
+                h: meanH,
+                s: sSum / members.length,
+                v: vSum / members.length
             };
         });
     }
 
-    // Decide cluster->team mapping: prefer votes from existing bindings, else configured jersey colors
-    let voteStraight = 0; // cluster0=A, cluster1=B
-    let voteSwapped = 0;  // cluster0=B, cluster1=A
+    // Map cluster 0/1 -> Team A / Team B using existing bindings first, else configured HSV jersey colors
+    let voteStraight = 0, voteSwapped = 0;
     samples.forEach((tr, i) => {
         const b = trackBindings[tr.trackId];
-        if (!b) return;
-        const weight = b.manual ? 3 : 1;
-        if ((labels[i] === 0 && b.team === 'A') || (labels[i] === 1 && b.team === 'B')) voteStraight += weight;
-        else voteSwapped += weight;
+        if (!b || b.gkLock) return;
+        const w = b.manual ? 3 : 1;
+        if ((labels[i] === 0 && b.team === 'A') || (labels[i] === 1 && b.team === 'B')) voteStraight += w;
+        else voteSwapped += w;
     });
 
     let straight;
     if (voteStraight !== voteSwapped) {
         straight = voteStraight > voteSwapped;
     } else {
-        const cA = hexToRgb(trackerState.teamA.color);
-        const cB = hexToRgb(trackerState.teamB.color);
-        straight = (colorDist(centers[0], cA) + colorDist(centers[1], cB)) <=
-                   (colorDist(centers[0], cB) + colorDist(centers[1], cA));
+        const hsvA = hexToHsv(trackerState.teamA.color);
+        const hsvB = hexToHsv(trackerState.teamB.color);
+        straight = (hsvJerseyDistance(centers[0], hsvA) + hsvJerseyDistance(centers[1], hsvB)) <=
+                   (hsvJerseyDistance(centers[0], hsvB) + hsvJerseyDistance(centers[1], hsvA));
     }
 
-    samples.forEach((tr, i) => {
-        const k = labels[i];
-        if (colorDist(tr.rgb, centers[k]) > NEUTRAL_COLOR_OUTLIER_DIST) {
-            tr.autoTeam = null; // neutral / referee / bystander
+    tracks.forEach(tr => {
+        if (tr.isContrastingInCrease || trackBindings[tr.trackId]?.gkLock) {
+            tr.isReferee = false;
             return;
         }
+        if (!tr.hsv || tr.isReferee) {
+            tr.autoTeam = null;
+            return;
+        }
+        const d0 = hsvJerseyDistance(tr.hsv, centers[0]);
+        const d1 = hsvJerseyDistance(tr.hsv, centers[1]);
+        const minD = Math.min(d0, d1);
+        if (minD > HSV_REFEREE_THRESHOLD + 0.04) {
+            tr.autoTeam = null;
+            tr.isReferee = true;
+            return;
+        }
+        const k = d0 <= d1 ? 0 : 1;
         tr.autoTeam = straight ? (k === 0 ? 'A' : 'B') : (k === 0 ? 'B' : 'A');
     });
     return true;
+}
+
+// ============================================================
+// HANDBALL DOMAIN LOGIC: 6m #1 GK LOCK, 7v7 CAP, PHASE BADGE
+// ============================================================
+function distanceToGoalMouth(courtPt, isTopGoal) {
+    if (!courtPt || !Number.isFinite(courtPt.x) || !Number.isFinite(courtPt.y)) return Infinity;
+    const yGoal = isTopGoal ? 10 : 550;
+    const dx = courtPt.x < 129 ? (129 - courtPt.x) : (courtPt.x > 171 ? (courtPt.x - 171) : 0);
+    const dy = Math.abs(courtPt.y - yGoal);
+    return Math.hypot(dx, dy);
+}
+
+// Returns which team defends Top Goal vs Bottom Goal based on current court orientation
+function getDefendingTeamForGoal(isTopGoal) {
+    const primaryAtBottom = isPrimaryGoalAtBottom();
+    if (isTopGoal) return primaryAtBottom ? 'A' : 'B';
+    return primaryAtBottom ? 'B' : 'A';
+}
+
+function findOnCourtGoalkeeperToken(side) {
+    const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+    const onCourt = team.players.filter(p => team.playerState[p.nomor] === 'court').slice(0, 7);
+    return onCourt.find(p => p.nomor === '1') ||
+           onCourt.find(p => String(p.posisi || '').toUpperCase() === 'GK') ||
+           onCourt[0] || null;
+}
+
+function computeCourtInteriorScore(pt) {
+    if (!pt) return 0;
+    const dxEdge = Math.min(pt.x - 10, 290 - pt.x) / 140; // 0 at sideline -> 1 at center axis
+    const dyEdge = Math.min(pt.y - 10, 550 - pt.y) / 270;
+    return Math.max(0, Math.min(1, dxEdge * 0.7 + dyEdge * 0.3));
+}
+
+function updateHandballPhaseIndicator() {
+    const barEl = document.getElementById('tactical-phase-bar');
+    const txtEl = document.getElementById('tactical-phase-text');
+    if (!barEl || !txtEl) return;
+
+    if (!autoTrackEnabled) {
+        currentOffenseTeam = null;
+        barEl.className = 'tt-phase-bar';
+        txtEl.textContent = 'Fase: Menunggu Deteksi...';
+        return;
+    }
+
+    // Collect active on-court bound/tracked positions per team (excluding #1 GK)
+    const ptsByTeam = { A: [], B: [] };
+    activeTracks.forEach(tr => {
+        if ((tr.hits || 0) < MIN_CONFIRM_HITS || tr.missedFrames > 4 || tr.isReferee) return;
+        const bound = trackBindings[tr.trackId];
+        if (bound?.gkLock) return;
+        const side = bound ? bound.team : (tr.autoTeam || tr.suggestedTeam);
+        if (side !== 'A' && side !== 'B') return;
+        const pt = getTrackFootCourtPoint(tr, true);
+        if (pt) ptsByTeam[side].push(pt);
+    });
+
+    let detectedOffense = null;
+    // Check both goals to see if one team is defending its 6m-9m wall while the opponent spreads outside >9m
+    [true, false].forEach(isTopGoal => {
+        if (detectedOffense) return;
+        const defSide = getDefendingTeamForGoal(isTopGoal);
+        const atkSide = defSide === 'A' ? 'B' : 'A';
+        const defPts = ptsByTeam[defSide];
+        const atkPts = ptsByTeam[atkSide];
+        if (defPts.length < 1 || atkPts.length < 2) return;
+
+        // Filter players operating in this attacking half of the court
+        const inHalf = p => isTopGoal ? (p.y <= 300) : (p.y >= 260);
+        const defHalf = defPts.filter(inHalf);
+        const atkHalf = atkPts.filter(inHalf);
+        if (defHalf.length < 1 || atkHalf.length < 2) return;
+
+        const defDists = defHalf.map(p => distanceToGoalMouth(p, isTopGoal));
+        const atkDists = atkHalf.map(p => distanceToGoalMouth(p, isTopGoal));
+        const avgDef = defDists.reduce((s, d) => s + d, 0) / defDists.length;
+        const avgAtk = atkDists.reduce((s, d) => s + d, 0) / atkDists.length;
+        const defOnWall = defDists.filter(d => d >= 42 && d <= 136).length; // 3m..9.7m defensive arc
+        const atkOutside9m = atkDists.filter(d => d >= 118).length;         // ~8.5m..14m backcourt spread
+
+        if (defOnWall >= 1 && atkOutside9m >= 2 && avgAtk > avgDef + 16) {
+            detectedOffense = atkSide;
+        }
+    });
+
+    // Short hysteresis (2 consecutive votes) so phase badge never flickers mid-pass
+    if (detectedOffense) {
+        if (phaseVoteSide === detectedOffense) {
+            phaseVoteStreak = Math.min(6, phaseVoteStreak + 1);
+        } else {
+            phaseVoteSide = detectedOffense;
+            phaseVoteStreak = 1;
+        }
+        if (phaseVoteStreak >= 2) {
+            currentOffenseTeam = detectedOffense;
+        }
+    }
+
+    if (currentOffenseTeam === 'A' || currentOffenseTeam === 'B') {
+        const offName = currentOffenseTeam === 'A' ? trackerState.teamA.name : trackerState.teamB.name;
+        const defName = currentOffenseTeam === 'A' ? trackerState.teamB.name : trackerState.teamA.name;
+        barEl.className = `tt-phase-bar phase-${currentOffenseTeam}`;
+        txtEl.textContent = `Fase: ${offName} Offense vs ${defName} Defense`;
+    } else {
+        barEl.className = 'tt-phase-bar';
+        txtEl.textContent = 'Fase: Transisi / Seimbang';
+    }
 }
 
 function autoAssignTracksToRoster() {
@@ -2431,69 +3094,172 @@ function autoAssignTracksToRoster() {
         }
     });
 
-    // 2. Confirmed, currently visible tracks (already filtered by court ROI & size during detection)
-    const confirmed = activeTracks.filter(tr => (tr.hits || 0) >= 3 && tr.missedFrames === 0);
-    const clustered = classifyTracksByJerseyClusters(confirmed);
-    const candidates = confirmed.filter(tr => !trackBindings[tr.trackId]);
-    if (!candidates.length) return false;
-
-    // 3. Free on-court roster tokens (#1-#7 per team) not bound and not manually locked
-    const boundKeys = new Set(Object.values(trackBindings).map(b => playerKey(b.team, b.nomor)));
-    const freeTokens = [];
-    ['A', 'B'].forEach(side => {
-        const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
-        team.players
-            .filter(p => team.playerState[p.nomor] === 'court')
-            .slice(0, 7)
-            .forEach(p => {
-                const key = playerKey(side, p.nomor);
-                if (boundKeys.has(key) || isPlayerManuallyLocked(key)) return;
-                const pos = trackerState.tokenPositions[key];
-                if (!pos) return;
-                freeTokens.push({ side, nomor: p.nomor, key, x: pos.x, y: pos.y });
-            });
-    });
-    if (!freeTokens.length) return false;
-
-    // 4. Build candidate pairs (team-matched), then greedy global nearest matching
-    const pairs = [];
-    candidates.forEach(tr => {
-        const pt = getTrackFootCourtPoint(tr, false);
-        if (!pt) return;
-        let allowedTeams;
-        if (clustered) {
-            if (tr.autoTeam === null) return; // neutral (referee/bystander): never forced into a team
-            allowedTeams = [tr.autoTeam];
-        } else if (tr.suggestedTeam === 'A' || tr.suggestedTeam === 'B') {
-            allowedTeams = [tr.suggestedTeam];
-        } else {
-            allowedTeams = ['A', 'B']; // ambiguous with too few samples: nearest token of either team
-        }
-        freeTokens.forEach(tok => {
-            if (!allowedTeams.includes(tok.side)) return;
-            pairs.push({ tr, tok, pt, d: Math.hypot(pt.x - tok.x, pt.y - tok.y) });
-        });
-    });
-    pairs.sort((a, b) => a.d - b.d);
-
-    const usedTracks = new Set();
-    const usedTokens = new Set();
+    const confirmed = activeTracks.filter(tr => (tr.hits || 0) >= MIN_CONFIRM_HITS && tr.missedFrames === 0);
     let assignedAny = false;
     let needRebuild = false;
-    pairs.forEach(({ tr, tok, pt }) => {
-        if (usedTracks.has(tr.trackId) || usedTokens.has(tok.key)) return;
-        usedTracks.add(tr.trackId);
-        usedTokens.add(tok.key);
 
-        trackBindings[tr.trackId] = { team: tok.side, nomor: tok.nomor, auto: true, manual: false };
-        tokenTargets[tok.key] = { x: pt.x, y: pt.y };
-        const pos = trackerState.tokenPositions[tok.key];
-        if (pos.offFrame) {
-            pos.offFrame = false;
-            needRebuild = true;
+    // 2. HANDBALL DOMAIN RULE 1: Automatic Goalkeeper (#1 GK) Lock in 6m Goal Crease (84 SVG units = 6.0m)
+    confirmed.forEach(tr => { tr.isContrastingInCrease = false; });
+    [true, false].forEach(isTopGoal => {
+        if (calibrationScope === 'half_top' && !isTopGoal) return;
+        if (calibrationScope === 'half_bottom' && isTopGoal) return;
+
+        const defSide = getDefendingTeamForGoal(isTopGoal);
+        const gkPlayer = findOnCourtGoalkeeperToken(defSide);
+        if (!gkPlayer) return;
+        const gkKey = playerKey(defSide, gkPlayer.nomor);
+        if (isPlayerManuallyLocked(gkKey)) return;
+
+        // Keep manual GK lock untouched if coach explicitly bound it
+        const existingManualTid = Object.keys(trackBindings).find(tid => {
+            const b = trackBindings[tid];
+            return b.team === defSide && b.nomor === gkPlayer.nomor && b.manual;
+        });
+        if (existingManualTid) return;
+
+        let bestGkTrack = null;
+        let bestGkMetric = Infinity;
+
+        confirmed.forEach(tr => {
+            // Skip tracks manually locked to a different player
+            const curB = trackBindings[tr.trackId];
+            if (curB && curB.manual) return;
+            const pt = getTrackFootCourtPoint(tr, false);
+            if (!pt) return;
+            const distGoal = distanceToGoalMouth(pt, isTopGoal);
+            const isContrasting = Boolean(tr.rawIsReferee); // Contrasting GK kit differs from both outfield teams!
+
+            // Candidate if: inside 6m (<= 84) with contrasting GK jersey, OR deep inside 4.5m goal mouth (<= 63) consistently
+            if ((distGoal <= 84 && isContrasting) || (distGoal <= 63 && (tr.gkCreaseFrames || 0) >= 2)) {
+                const metric = distGoal - (isContrasting ? 24 : 0);
+                if (metric < bestGkMetric) {
+                    bestGkMetric = metric;
+                    bestGkTrack = { tr, pt };
+                }
+            }
+        });
+
+        if (bestGkTrack) {
+            const { tr, pt } = bestGkTrack;
+            tr.isReferee = false; // Contrasting jersey inside 6m crease is a Goalkeeper, NOT a referee!
+            tr.isContrastingInCrease = true;
+            tr.autoTeam = defSide;
+
+            // Release any stale auto-binding on #1 GK or on this track
+            releaseBindingsForPlayer(defSide, gkPlayer.nomor, true);
+            if (trackBindings[tr.trackId] && !trackBindings[tr.trackId].manual) {
+                const old = trackBindings[tr.trackId];
+                delete tokenTargets[playerKey(old.team, old.nomor)];
+                delete trackBindings[tr.trackId];
+            }
+
+            trackBindings[tr.trackId] = { team: defSide, nomor: gkPlayer.nomor, auto: true, manual: false, gkLock: true };
+            tokenTargets[gkKey] = { x: pt.x, y: pt.y };
+            if (trackerState.tokenPositions[gkKey]?.offFrame) {
+                trackerState.tokenPositions[gkKey].offFrame = false;
+                needRebuild = true;
+            }
+            assignedAny = true;
         }
-        assignedAny = true;
     });
+
+    // Release any old non-manual bindings on tracks now confirmed as UNASSIGNED / REFEREE
+    confirmed.forEach(tr => {
+        if (tr.isReferee && trackBindings[tr.trackId] && !trackBindings[tr.trackId].manual) {
+            const b = trackBindings[tr.trackId];
+            delete tokenTargets[playerKey(b.team, b.nomor)];
+            delete trackBindings[tr.trackId];
+        }
+    });
+
+    // 3. Shadow-Resistant HSV 2-Cluster Team Classification for outfield tracks
+    const clustered = classifyTracksByJerseyClusters(confirmed);
+
+    // 4. HANDBALL DOMAIN RULE 2: Strict 7v7 Court Cap (rank by confidence + interior distance, discard sideline >7)
+    const countBoundForTeam = side => Object.values(trackBindings).filter(b => b.team === side).length;
+    const rawUnbound = confirmed.filter(tr => !trackBindings[tr.trackId] && !tr.isReferee);
+
+    const cappedCandidates = [];
+    ['A', 'B'].forEach(side => {
+        const slotsLeft = Math.max(0, MAX_COURT_PLAYERS_PER_TEAM - countBoundForTeam(side));
+        if (slotsLeft <= 0) return;
+        const sideTracks = rawUnbound.filter(tr => {
+            const tSide = clustered ? tr.autoTeam : tr.suggestedTeam;
+            return tSide === side;
+        });
+        sideTracks.sort((a, b) => {
+            const ptA = getTrackFootCourtPoint(a, false);
+            const ptB = getTrackFootCourtPoint(b, false);
+            const rankA = (a.score || 0.7) * 0.58 + computeCourtInteriorScore(ptA) * 0.42;
+            const rankB = (b.score || 0.7) * 0.58 + computeCourtInteriorScore(ptB) * 0.42;
+            return rankB - rankA;
+        });
+        sideTracks.slice(0, slotsLeft).forEach(tr => cappedCandidates.push(tr));
+    });
+
+    // Include ambiguous tracks only when clustering did not run and teams still have room under 7v7 cap
+    if (!clustered) {
+        rawUnbound
+            .filter(tr => !tr.suggestedTeam && !cappedCandidates.includes(tr))
+            .sort((a, b) => (b.score || 0.5) - (a.score || 0.5))
+            .forEach(tr => cappedCandidates.push(tr));
+    }
+
+    if (cappedCandidates.length > 0) {
+        const boundKeys = new Set(Object.values(trackBindings).map(b => playerKey(b.team, b.nomor)));
+        const freeTokens = [];
+        ['A', 'B'].forEach(side => {
+            if (countBoundForTeam(side) >= MAX_COURT_PLAYERS_PER_TEAM) return;
+            const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
+            team.players
+                .filter(p => team.playerState[p.nomor] === 'court')
+                .slice(0, MAX_COURT_PLAYERS_PER_TEAM)
+                .forEach(p => {
+                    const key = playerKey(side, p.nomor);
+                    if (boundKeys.has(key) || isPlayerManuallyLocked(key)) return;
+                    const pos = trackerState.tokenPositions[key];
+                    if (!pos) return;
+                    freeTokens.push({ side, nomor: p.nomor, key, x: pos.x, y: pos.y });
+                });
+        });
+
+        const pairs = [];
+        cappedCandidates.forEach(tr => {
+            const pt = getTrackFootCourtPoint(tr, false);
+            if (!pt) return;
+            const tSide = clustered ? tr.autoTeam : tr.suggestedTeam;
+            const allowedTeams = (tSide === 'A' || tSide === 'B') ? [tSide] : ['A', 'B'];
+            freeTokens.forEach(tok => {
+                if (!allowedTeams.includes(tok.side)) return;
+                pairs.push({ tr, tok, pt, d: Math.hypot(pt.x - tok.x, pt.y - tok.y) });
+            });
+        });
+        pairs.sort((a, b) => a.d - b.d);
+
+        const usedTracks = new Set();
+        const usedTokens = new Set();
+        const addedPerTeam = { A: countBoundForTeam('A'), B: countBoundForTeam('B') };
+
+        pairs.forEach(({ tr, tok, pt }) => {
+            if (usedTracks.has(tr.trackId) || usedTokens.has(tok.key)) return;
+            if (addedPerTeam[tok.side] >= MAX_COURT_PLAYERS_PER_TEAM) return; // Strict 7v7 cap!
+            usedTracks.add(tr.trackId);
+            usedTokens.add(tok.key);
+            addedPerTeam[tok.side]++;
+
+            trackBindings[tr.trackId] = { team: tok.side, nomor: tok.nomor, auto: true, manual: false, gkLock: false };
+            tokenTargets[tok.key] = { x: pt.x, y: pt.y };
+            const pos = trackerState.tokenPositions[tok.key];
+            if (pos.offFrame) {
+                pos.offFrame = false;
+                needRebuild = true;
+            }
+            assignedAny = true;
+        });
+    }
+
+    // 5. HANDBALL DOMAIN RULE 3: Live Offense vs Defense Phase Indicator
+    updateHandballPhaseIndicator();
 
     if (needRebuild) {
         renderCourtTokens();
@@ -2545,7 +3311,7 @@ function updateCourtTokenTransform(key, x, y) {
 }
 
 // ============================================================
-// AUTO-TRACK ENGINE (COCO-SSD + CENTROID/IoU + SMOOTHING)
+// AUTO-TRACK ENGINE (YOLOv8n/YOLO11n ONNX WEB + COCO-SSD FALLBACK)
 // ============================================================
 function updateAIStatus(text, stateClass = '') {
     const el = document.getElementById('ai-track-status');
@@ -2554,10 +3320,255 @@ function updateAIStatus(text, stateClass = '') {
     el.className = `tt-ai-status ${stateClass}`;
 }
 
+function triggerOnnxModelPicker() {
+    document.getElementById('onnx-model-input')?.click();
+}
+
+async function handleLocalOnnxSelect(e) {
+    const file = e.target?.files?.[0];
+    if (!file) return;
+    try {
+        customOnnxModelBuffer = await file.arrayBuffer();
+        customOnnxModelName = file.name;
+        yoloSession = null;
+        const btn = document.getElementById('btn-load-onnx');
+        if (btn) {
+            btn.classList.add('loaded');
+            btn.textContent = `🧠 ${file.name.replace(/\.onnx$/i, '').slice(0, 10)}`;
+        }
+        if (autoTrackEnabled) {
+            updateAIStatus('AI: Memuat YOLO ONNX...', 'loading');
+            const ok = await tryLoadYoloOnnxSession();
+            if (ok) {
+                activeAIEngine = 'YOLO';
+                updateAIStatus('AI: YOLO Aktif', 'active');
+                showToast(`🧠 Model ${file.name} aktif di ONNX Runtime Web!`);
+            }
+        } else {
+            showToast(`🧠 File ${file.name} siap. Aktifkan Auto-Track untuk menjalankan YOLO.`);
+        }
+    } catch (err) {
+        console.warn('[AWIM ONNX Picker Error]', err);
+        showToast('Gagal membaca file .onnx lokal');
+    }
+}
+
+async function tryCreateOnnxSession(source) {
+    if (typeof ort === 'undefined' || !ort.InferenceSession) return null;
+    if (ort.env?.wasm) {
+        ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
+        ort.env.wasm.numThreads = 1;
+    }
+    const providerChains = [['webgpu'], ['webgl'], ['wasm']];
+    for (const ep of providerChains) {
+        try {
+            const session = await ort.InferenceSession.create(source, {
+                executionProviders: ep,
+                graphOptimizationLevel: 'all'
+            });
+            if (session) return session;
+        } catch (epErr) {
+            // Try next execution provider gracefully
+        }
+    }
+    return null;
+}
+
+async function tryLoadYoloOnnxSession() {
+    if (yoloSession) return true;
+    if (typeof ort === 'undefined' || !ort.InferenceSession) return false;
+
+    // 1. Prefer user-picked local ArrayBuffer (.onnx works even on file:// without server!)
+    if (customOnnxModelBuffer) {
+        yoloSession = await tryCreateOnnxSession(customOnnxModelBuffer);
+        if (yoloSession) return true;
+    }
+
+    // 2. Try configured relative model paths (./models/yolov8n.onnx, ./models/yolo11n.onnx)
+    const isFileProto = typeof window !== 'undefined' && window.location?.protocol === 'file:';
+    for (const modelPath of YOLO_MODEL_CONFIG.candidatePaths) {
+        if (isFileProto && typeof sim === 'undefined') break; // avoid noisy CORS fetch error on bare file:// when no local buffer chosen
+        const sess = await tryCreateOnnxSession(modelPath);
+        if (sess) {
+            yoloSession = sess;
+            return true;
+        }
+    }
+    return false;
+}
+
+async function initDetectionEngine() {
+    // 1. Attempt YOLOv8n / YOLO11n via ONNX Runtime Web first
+    updateAIStatus('AI: Cek YOLO ONNX...', 'loading');
+    const yoloReady = await tryLoadYoloOnnxSession();
+    if (yoloReady && yoloSession) {
+        activeAIEngine = 'YOLO';
+        const btn = document.getElementById('btn-load-onnx');
+        if (btn) btn.classList.add('loaded');
+        updateAIStatus('AI: YOLO Aktif', 'active');
+        return 'YOLO';
+    }
+
+    // 2. Automatic graceful fallback to TensorFlow.js COCO-SSD (WebGL GPU backend)
+    updateAIStatus('AI: Fallback COCO-SSD WebGL...', 'loading');
+    if (typeof tf !== 'undefined') {
+        try {
+            if (tf.getBackend() !== 'webgl') {
+                await tf.setBackend('webgl');
+            }
+            await tf.ready();
+        } catch (webglErr) {
+            console.warn('[AWIM AI] WebGL backend gagal, fallback ke backend default:', webglErr);
+            await tf.ready();
+        }
+    }
+    if (!cocoModel) {
+        if (typeof cocoSsd === 'undefined') {
+            throw new Error('ONNX & COCO-SSD belum termuat');
+        }
+        cocoModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    }
+    activeAIEngine = 'COCO-SSD';
+    updateAIStatus('AI: COCO-SSD Aktif', 'active');
+    return 'COCO-SSD';
+}
+
+function applyYoloNMS(candidates, iouThreshold, maxDet) {
+    candidates.sort((a, b) => b.score - a.score);
+    const selected = [];
+    for (let i = 0; i < candidates.length && selected.length < maxDet; i++) {
+        const cand = candidates[i];
+        let suppressed = false;
+        for (let j = 0; j < selected.length; j++) {
+            const sel = selected[j];
+            const x1 = Math.max(cand.x, sel.x);
+            const y1 = Math.max(cand.y, sel.y);
+            const x2 = Math.min(cand.x + cand.w, sel.x + sel.w);
+            const y2 = Math.min(cand.y + cand.h, sel.y + sel.h);
+            const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+            const union = cand.w * cand.h + sel.w * sel.h - inter;
+            if (union > 0 && (inter / union) > iouThreshold) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) selected.push(cand);
+    }
+    return selected;
+}
+
+async function detectPersonsYoloOnnx(srcCanvas, srcW, srcH) {
+    if (!yoloSession || typeof ort === 'undefined') return [];
+    const inputName = yoloSession.inputNames?.[0] || 'images';
+
+    // Determine square input size from ONNX metadata (e.g. 320x320 or 416x416)
+    let S = YOLO_MODEL_CONFIG.inputSize;
+    const rawMeta = yoloSession.inputMetadata?.[inputName] || yoloSession.inputMetadata?.[0];
+    const metaDims = rawMeta?.dimensions || rawMeta?.shape;
+    if (Array.isArray(metaDims) && Number.isFinite(metaDims[2]) && metaDims[2] >= 160 && metaDims[2] <= 640) {
+        S = metaDims[2];
+    }
+
+    if (!yoloLetterboxCanvas) {
+        yoloLetterboxCanvas = document.createElement('canvas');
+        yoloLetterboxCtx = yoloLetterboxCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (yoloLetterboxCanvas.width !== S) yoloLetterboxCanvas.width = S;
+    if (yoloLetterboxCanvas.height !== S) yoloLetterboxCanvas.height = S;
+
+    const scale = Math.min(S / srcW, S / srcH);
+    const newW = Math.round(srcW * scale);
+    const newH = Math.round(srcH * scale);
+    const padX = Math.floor((S - newW) / 2);
+    const padY = Math.floor((S - newH) / 2);
+
+    yoloLetterboxCtx.fillStyle = '#727272';
+    yoloLetterboxCtx.fillRect(0, 0, S, S);
+    yoloLetterboxCtx.drawImage(srcCanvas, 0, 0, srcW, srcH, padX, padY, newW, newH);
+
+    const rgba = yoloLetterboxCtx.getImageData(0, 0, S, S).data;
+    const plane = S * S;
+    const floatData = new Float32Array(3 * plane);
+    const inv255 = 1 / 255;
+    for (let i = 0, p = 0; i < plane; i++, p += 4) {
+        floatData[i] = rgba[p] * inv255;
+        floatData[plane + i] = rgba[p + 1] * inv255;
+        floatData[2 * plane + i] = rgba[p + 2] * inv255;
+    }
+
+    const inputTensor = new ort.Tensor('float32', floatData, [1, 3, S, S]);
+    const outputs = await yoloSession.run({ [inputName]: inputTensor });
+    const outName = yoloSession.outputNames?.[0];
+    const outTensor = (outName && outputs[outName]) ? outputs[outName] : Object.values(outputs)[0];
+    if (!outTensor || !outTensor.data || !Array.isArray(outTensor.dims)) return [];
+
+    const data = outTensor.data;
+    const dims = outTensor.dims;
+    const rawBoxes = [];
+    const confMin = YOLO_MODEL_CONFIG.confThreshold;
+
+    if (dims.length === 3 && dims[2] === 6) {
+        // End-to-end YOLOv10 / YOLO11 NMS format: [1, N, 6] -> [x1, y1, x2, y2, score, classId]
+        const N = dims[1];
+        for (let i = 0; i < N; i++) {
+            const base = i * 6;
+            const score = data[base + 4];
+            const cls = Math.round(data[base + 5]);
+            if (cls !== 0 || !Number.isFinite(score) || score < confMin) continue;
+            let x1 = data[base], y1 = data[base + 1], x2 = data[base + 2], y2 = data[base + 3];
+            if (x2 <= 1.5 && y2 <= 1.5) { x1 *= S; y1 *= S; x2 *= S; y2 *= S; }
+            const bx = Math.max(0, (x1 - padX) / scale);
+            const by = Math.max(0, (y1 - padY) / scale);
+            const bw = Math.min(srcW - bx, (x2 - x1) / scale);
+            const bh = Math.min(srcH - by, (y2 - y1) / scale);
+            if (bw > 2 && bh > 4) rawBoxes.push({ x: bx, y: by, w: bw, h: bh, score });
+        }
+    } else if (dims.length === 3) {
+        // Standard YOLOv8n / YOLO11n raw head: [1, 84, N] (channels-first) OR [1, N, 84] (anchors-first)
+        const d1 = dims[1], d2 = dims[2];
+        const channelsFirst = (d1 === 84 || d1 === 85 || d1 === 5 || (d1 <= 90 && d2 > 90));
+        const N = channelsFirst ? d2 : d1;
+        const C = channelsFirst ? d1 : d2;
+
+        for (let i = 0; i < N; i++) {
+            const score = channelsFirst
+                ? (C === 85 ? data[4 * N + i] * data[5 * N + i] : data[4 * N + i]) // class 0 = person
+                : (C === 85 ? data[i * C + 4] * data[i * C + 5] : data[i * C + 4]);
+            if (!Number.isFinite(score) || score < confMin) continue;
+
+            let cx = channelsFirst ? data[0 * N + i] : data[i * C + 0];
+            let cy = channelsFirst ? data[1 * N + i] : data[i * C + 1];
+            let w  = channelsFirst ? data[2 * N + i] : data[i * C + 2];
+            let h  = channelsFirst ? data[3 * N + i] : data[i * C + 3];
+            if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(w) || !Number.isFinite(h)) continue;
+
+            // Auto-scale normalized [0..1] exports to [0..S]
+            if (w <= 1.5 && h <= 1.5 && cx <= 1.5 && cy <= 1.5) {
+                cx *= S; cy *= S; w *= S; h *= S;
+            }
+
+            const bx = Math.max(0, (cx - w * 0.5 - padX) / scale);
+            const by = Math.max(0, (cy - h * 0.5 - padY) / scale);
+            const bw = Math.min(srcW - bx, w / scale);
+            const bh = Math.min(srcH - by, h / scale);
+            if (bw > 2 && bh > 4) {
+                rawBoxes.push({ x: bx, y: by, w: bw, h: bh, score });
+            }
+        }
+    }
+
+    const nmsBoxes = applyYoloNMS(rawBoxes, YOLO_MODEL_CONFIG.iouThreshold, YOLO_MODEL_CONFIG.maxDetections);
+    return nmsBoxes.map(b => ({ class: 'person', bbox: [b.x, b.y, b.w, b.h], score: b.score }));
+}
+
 async function toggleAutoTrack() {
     const btn = document.getElementById('btn-autotrack');
     if (trackerState.mode !== 'video') {
         showToast('Import video (.MP4) terlebih dahulu untuk mengaktifkan Auto-Track');
+        return;
+    }
+    if (isModelLoading) {
+        showToast('Sedang memuat engine AI, mohon tunggu sebentar...');
         return;
     }
 
@@ -2566,75 +3577,104 @@ async function toggleAutoTrack() {
     btn.textContent = autoTrackEnabled ? '🤖 Auto-Track: ON' : '🤖 Auto-Track: OFF';
 
     if (autoTrackEnabled) {
-        if (!cocoModel && !isModelLoading) {
+        if (!yoloSession && !cocoModel) {
             isModelLoading = true;
-            updateAIStatus('AI: Memuat Model...', 'loading');
             try {
-                if (typeof cocoSsd === 'undefined') {
-                    throw new Error('COCO-SSD library belum termuat');
-                }
-                cocoModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
-                updateAIStatus('AI: Aktif', 'active');
-                showToast('🤖 Model AI siap! Foot-ring otomatis ditautkan ke token roster (klik cincin kaki untuk koreksi manual).');
+                const engine = await initDetectionEngine();
+                showToast(`🤖 AI ${engine} aktif (15–20 FPS + Kalman + HSV)!`);
             } catch (err) {
-                console.error(err);
+                console.error('[AWIM AI Load Error]', err);
                 autoTrackEnabled = false;
                 btn.classList.remove('active');
                 btn.textContent = '🤖 Auto-Track: OFF';
-                updateAIStatus('AI: Gagal Muat', '');
+                updateAIStatus(`AI Error: ${(err?.message || 'Gagal muat').slice(0, 24)}`, 'error');
                 showToast('Gagal memuat model AI (periksa koneksi internet untuk CDN pertama kali).');
                 isModelLoading = false;
                 return;
             }
             isModelLoading = false;
+        } else {
+            activeAIEngine = yoloSession ? 'YOLO' : 'COCO-SSD';
         }
+        lastDetectionTimestamp = 0;
         startTrackingLoop();
-        runDetectionFrame(true);
+        try {
+            await runDetectionFrame(true);
+            smoothAndRenderTracks();
+        } catch (initErr) {
+            console.error('[AWIM AI Initial Frame Error]', initErr);
+        }
     } else {
-        stopTrackingLoop();
+        if (!liveCourtEnabled) stopTrackingLoop();
         releaseAllAutoBindings();
         tokenTargets = {};
         hoveredTrackId = null;
         updateAIStatus('AI: Nonaktif', '');
+        updateHandballPhaseIndicator();
         const tracksLayer = document.getElementById('ai-tracks-layer');
         if (tracksLayer) tracksLayer.innerHTML = '';
     }
     renderAIOverlayCanvas();
 }
 
-const DETECTION_INTERVAL_MS = 75; // Target ~10–13+ FPS for fast handball play
-const DETECTION_CANVAS_W = 352;   // Fast downscaled width without freezing UI
+// Target 15–20 FPS AI detection cadence (50ms–66ms interval) on 320px WebGL canvas
+const DETECTION_MIN_MS = 50;      // 20.0 FPS ceiling
+const DETECTION_TARGET_MS = 56;   // ~17.9 FPS target center (15–20 FPS range)
+const DETECTION_CANVAS_W = 320;   // Downscaled 320px width for sustained 15–20 FPS
 
 function startTrackingLoop() {
     if (!detectionTimer) {
         const scheduleNext = async () => {
-            if (!autoTrackEnabled) {
+            if (!autoTrackEnabled && !liveCourtEnabled) {
                 detectionTimer = null;
                 return;
             }
             const t0 = performance.now();
-            const video = document.getElementById('tactical-video');
-            if (trackerState.mode === 'video' && video && !video.paused && !video.ended) {
-                await runDetectionFrame(false);
-            }
-            const elapsed = performance.now() - t0;
-            const delay = Math.max(12, DETECTION_INTERVAL_MS - elapsed);
-            if (autoTrackEnabled) {
-                detectionTimer = setTimeout(scheduleNext, delay);
-            } else {
-                detectionTimer = null;
+            try {
+                const video = document.getElementById('tactical-video');
+                const isPlayingVideo = trackerState.mode === 'video' && video && !video.paused && !video.ended && video.readyState >= 2;
+                if (isPlayingVideo) {
+                    const courtInterval = liveCourtLocked ? CAMERA_MOTION_CHECK_MS : LIVE_COURT_INTERVAL_MS;
+                    if (autoTrackEnabled && (t0 - lastDetectionStartMs) >= DETECTION_MIN_MS) {
+                        lastDetectionStartMs = t0;
+                        await runDetectionFrame(false);
+                    } else if (!autoTrackEnabled && liveCourtEnabled && (t0 - lastLiveCourtDetectMs) >= courtInterval) {
+                        lastLiveCourtDetectMs = t0;
+                        runLiveCourtDetectionFromVideo(false);
+                    }
+                }
+            } catch (loopErr) {
+                console.error('[AWIM AI Scheduler Error]', loopErr);
+                updateAIStatus(`AI Error: ${(loopErr?.message || 'Loop').slice(0, 22)}`, 'error');
+            } finally {
+                if (autoTrackEnabled || liveCourtEnabled) {
+                    const elapsed = performance.now() - t0;
+                    const delay = Math.max(4, DETECTION_TARGET_MS - elapsed);
+                    detectionTimer = setTimeout(scheduleNext, delay);
+                } else {
+                    detectionTimer = null;
+                }
             }
         };
-        detectionTimer = setTimeout(scheduleNext, 20);
+        detectionTimer = setTimeout(scheduleNext, 16);
     }
     if (!animFrameId) {
         const step = () => {
-            if (!autoTrackEnabled) {
+            if (!autoTrackEnabled && !liveCourtEnabled) {
                 animFrameId = null;
                 return;
             }
-            smoothAndRenderTracks();
-            animFrameId = requestAnimationFrame(step);
+            try {
+                smoothAndRenderTracks();
+            } catch (renderErr) {
+                console.error('[AWIM AI Render Error]', renderErr);
+                updateAIStatus(`AI Render Err`, 'error');
+            }
+            if (autoTrackEnabled || liveCourtEnabled) {
+                animFrameId = requestAnimationFrame(step);
+            } else {
+                animFrameId = null;
+            }
         };
         animFrameId = requestAnimationFrame(step);
     }
@@ -2665,7 +3705,7 @@ function isPointInPolygon(u, v, poly) {
 }
 
 async function runDetectionFrame(forceRun = false) {
-    if (!cocoModel || isDetecting) return;
+    if ((!yoloSession && !cocoModel) || isDetecting) return;
     const video = document.getElementById('tactical-video');
     if (!video || video.readyState < 2 || (!forceRun && video.paused)) return;
 
@@ -2675,18 +3715,46 @@ async function runDetectionFrame(forceRun = false) {
         const ratio = (video.videoHeight || 270) / (video.videoWidth || 480);
         const targetH = Math.max(140, Math.round(targetW * ratio));
 
-        offscreenCanvas.width = targetW;
-        offscreenCanvas.height = targetH;
+        if (offscreenCanvas.width !== targetW) offscreenCanvas.width = targetW;
+        if (offscreenCanvas.height !== targetH) offscreenCanvas.height = targetH;
         offscreenCtx.drawImage(video, 0, 0, targetW, targetH);
 
-        const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.44);
-        const persons = predictions.filter(p => p.class === 'person');
+        // Smart Court Calibration: ~1000ms camera-motion check while locked, ~500ms smooth update while panning
+        const nowPre = performance.now();
+        const courtCheckInterval = liveCourtLocked ? CAMERA_MOTION_CHECK_MS : LIVE_COURT_INTERVAL_MS;
+        if (liveCourtEnabled && (forceRun || (nowPre - lastLiveCourtDetectMs) >= courtCheckInterval)) {
+            lastLiveCourtDetectMs = nowPre;
+            updateLiveCourtFromOffscreen(offscreenCtx, targetW, targetH, false);
+        }
 
-        const hasCourtROI = calibrationPoints.length === 4;
+        let persons = [];
+        if (yoloSession) {
+            try {
+                persons = await detectPersonsYoloOnnx(offscreenCanvas, targetW, targetH);
+                activeAIEngine = 'YOLO';
+            } catch (yoloErr) {
+                console.warn('[AWIM YOLO Runtime Error -> Fallback COCO-SSD]', yoloErr);
+                yoloSession = null;
+                if (!cocoModel && typeof cocoSsd !== 'undefined') {
+                    cocoModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+                }
+            }
+        }
+        if (!yoloSession && cocoModel) {
+            const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.35);
+            persons = Array.isArray(predictions)
+                ? predictions.filter(p => p && p.class === 'person' && Array.isArray(p.bbox))
+                : [];
+            activeAIEngine = 'COCO-SSD';
+        }
+
+        const activeCourtPoly = getActiveCourtPolygon();
+        const hasCourtROI = activeCourtPoly.length === 4;
         const detections = [];
 
         persons.forEach(p => {
             const [bx, by, bw, bh] = p.bbox;
+            if (!Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bw) || !Number.isFinite(bh)) return;
             const bbox = {
                 x: bx / targetW,
                 y: by / targetH,
@@ -2696,67 +3764,128 @@ async function runDetectionFrame(forceRun = false) {
 
             // Filter out abnormally large near-camera foreground occluders & tiny noise
             const area = bbox.w * bbox.h;
-            if (bbox.h > 0.58 || area > 0.22 || bbox.h < 0.04 || bbox.w < 0.015) {
+            if (bbox.h > 0.60 || area > 0.24 || bbox.h < 0.035 || bbox.w < 0.012) {
                 return;
             }
 
-            // Strict 4-point calibrated court ROI check using bottom-center foot point
+            // Court ROI check using bottom-center foot point (manual or Live-AI polygon)
             const footU = bbox.x + bbox.w / 2;
             const footV = bbox.y + bbox.h;
-            if (hasCourtROI && !isPointInPolygon(footU, footV, calibrationPoints)) {
+            if (hasCourtROI && !isPointInPolygon(footU, footV, activeCourtPoly)) {
                 return;
             }
 
-            const rgb = sampleUpperTorsoColor(offscreenCtx, bx, by, bw, bh, targetW, targetH);
-            const suggestedTeam = suggestTeamByColor(rgb);
+            const { rgb, hsv } = sampleUpperTorsoColorAndHSV(offscreenCtx, bx, by, bw, bh, targetW, targetH);
+            const cls = classifyJerseyTeamHSV(hsv);
             detections.push({
                 bbox,
                 footU,
                 footV,
                 cx: footU,
                 cy: bbox.y + bbox.h / 2,
+                score: Number.isFinite(p.score) ? p.score : 0.75,
                 rgb,
-                suggestedTeam
+                hsv,
+                suggestedTeam: cls.team,
+                isReferee: cls.isReferee
             });
         });
 
         const now = performance.now();
-        const dtSec = lastDetectionTimestamp > 0 ? Math.max(0.03, Math.min(0.5, (now - lastDetectionTimestamp) / 1000)) : 0.08;
-        updateTracksWithIoUAndCentroid(detections, dtSec, now);
+        const rawIntervalSec = lastDetectionTimestamp > 0 ? (now - lastDetectionTimestamp) / 1000 : 0.056;
+        const dtSec = Math.max(0.025, Math.min(0.4, rawIntervalSec));
+        updateTracksWithKalmanAndHungarian(detections, dtSec, now, forceRun);
 
-        if (lastDetectionTimestamp > 0 && dtSec > 0) {
-            measuredFps = (0.7 * measuredFps + 0.3 * (1 / dtSec));
+        if (lastDetectionTimestamp > 0 && rawIntervalSec > 0.01 && rawIntervalSec < 1.0) {
+            const instFps = 1 / rawIntervalSec;
+            measuredFps = measuredFps > 1 ? (0.72 * measuredFps + 0.28 * instFps) : instFps;
+        } else if (measuredFps <= 0) {
+            measuredFps = 1000 / DETECTION_TARGET_MS;
         }
         lastDetectionTimestamp = now;
-        const confirmedCount = activeTracks.filter(tr => tr.hits >= 3).length;
-        updateAIStatus(`AI: ${measuredFps.toFixed(1)} FPS (${confirmedCount} pemain)`, 'active');
+
+        const confirmedCount = activeTracks.filter(tr => (tr.hits || 0) >= MIN_CONFIRM_HITS && tr.missedFrames <= 3 && !tr.isReferee).length;
+        updateAIStatus(`AI: ${activeAIEngine} ${measuredFps.toFixed(1)} FPS (${confirmedCount} pemain)`, 'active');
+
+        // Ensure first forced detection immediately updates court tokens, renders foot-rings, & captures initial keyframe
+        if (forceRun) {
+            Object.keys(tokenTargets).forEach(key => {
+                if (isPlayerManuallyLocked(key)) return;
+                const pos = trackerState.tokenPositions[key];
+                const tgt = tokenTargets[key];
+                if (pos && tgt) {
+                    pos.x = tgt.x;
+                    pos.y = tgt.y;
+                }
+            });
+            renderCourtTokens();
+            renderAIOverlayCanvas();
+            if (confirmedCount > 0 && trackerState.keyframes.length === 0) {
+                const t = video.currentTime || 0;
+                lastAutoKeyframeTime = t;
+                trackerState.keyframes.push({
+                    time: Number(t.toFixed(2)),
+                    positions: JSON.parse(JSON.stringify(trackerState.tokenPositions))
+                });
+                renderKeyframeTicks();
+            }
+        }
     } catch (err) {
-        console.warn('Deteksi frame dilewati:', err);
+        console.error('[AWIM AI Frame Error]', err);
+        updateAIStatus(`AI Error: ${(err?.message || 'Deteksi').slice(0, 22)}`, 'error');
     } finally {
         isDetecting = false;
     }
 }
 
-function sampleUpperTorsoColor(ctx, bx, by, bw, bh, maxW, maxH) {
-    // Strictly crop central upper torso (exclude head, legs, and court floor margins)
-    const sx = Math.max(0, Math.floor(bx + bw * 0.28));
-    const sy = Math.max(0, Math.floor(by + bh * 0.22));
-    const sw = Math.max(2, Math.min(maxW - sx, Math.floor(bw * 0.44)));
-    const sh = Math.max(2, Math.min(maxH - sy, Math.floor(bh * 0.26)));
+// Sample upper-torso jersey region: middle 40% width (30%..70%) and 20%..55% height (avoids head, shorts, and court floor)
+function sampleUpperTorsoColorAndHSV(ctx, bx, by, bw, bh, maxW, maxH) {
+    const sx = Math.max(0, Math.floor(bx + bw * 0.30));
+    const sy = Math.max(0, Math.floor(by + bh * 0.20));
+    const sw = Math.max(2, Math.min(maxW - sx, Math.floor(bw * 0.40)));
+    const sh = Math.max(2, Math.min(maxH - sy, Math.floor(bh * 0.35)));
     try {
         const data = ctx.getImageData(sx, sy, sw, sh).data;
-        let r = 0, g = 0, b = 0, count = 0;
-        for (let i = 0; i < data.length; i += 16) {
-            r += data[i];
-            g += data[i + 1];
-            b += data[i + 2];
+        let rSum = 0, gSum = 0, bSum = 0, count = 0;
+        let sinH = 0, cosH = 0, satSum = 0, valSum = 0, chromaW = 0;
+
+        for (let i = 0; i < data.length; i += 12) {
+            const r = data[i], g = data[i + 1], b = data[i + 2];
+            rSum += r; gSum += g; bSum += b;
             count++;
+
+            const pxHsv = rgbToHsv(r, g, b);
+            const w = 0.15 + pxHsv.s; // weight colorful jersey fabric higher than washed specular glare
+            const rad = (pxHsv.h * Math.PI) / 180;
+            sinH += Math.sin(rad) * w;
+            cosH += Math.cos(rad) * w;
+            satSum += pxHsv.s;
+            valSum += pxHsv.v;
+            chromaW += w;
         }
-        if (!count) return { r: 128, g: 128, b: 128 };
-        return { r: Math.round(r / count), g: Math.round(g / count), b: Math.round(b / count) };
+        if (!count) {
+            return { rgb: { r: 128, g: 128, b: 128 }, hsv: { h: 0, s: 0, v: 0.5 } };
+        }
+        const rgb = {
+            r: Math.round(rSum / count),
+            g: Math.round(gSum / count),
+            b: Math.round(bSum / count)
+        };
+        let domH = (Math.atan2(sinH / (chromaW || 1), cosH / (chromaW || 1)) * 180) / Math.PI;
+        if (domH < 0) domH += 360;
+        const hsv = {
+            h: Number.isFinite(domH) ? domH : 0,
+            s: satSum / count,
+            v: valSum / count
+        };
+        return { rgb, hsv };
     } catch {
-        return { r: 128, g: 128, b: 128 };
+        return { rgb: { r: 128, g: 128, b: 128 }, hsv: { h: 0, s: 0, v: 0.5 } };
     }
+}
+
+function sampleUpperTorsoColor(ctx, bx, by, bw, bh, maxW, maxH) {
+    return sampleUpperTorsoColorAndHSV(ctx, bx, by, bw, bh, maxW, maxH).rgb;
 }
 
 function hexToRgb(hex) {
@@ -2766,14 +3895,8 @@ function hexToRgb(hex) {
 }
 
 function suggestTeamByColor(rgb) {
-    const cA = hexToRgb(trackerState.teamA.color);
-    const cB = hexToRgb(trackerState.teamB.color);
-    const distA = Math.hypot(rgb.r - cA.r, rgb.g - cA.g, rgb.b - cA.b);
-    const distB = Math.hypot(rgb.r - cB.r, rgb.g - cB.g, rgb.b - cB.b);
-    const minDist = Math.min(distA, distB);
-    // If clothing color does not match either team (e.g. referee or bystander), mark neutral/unassigned
-    if (minDist > 115) return null;
-    return distA <= distB ? 'A' : 'B';
+    if (!rgb) return null;
+    return classifyJerseyTeamHSV(rgbToHsv(rgb.r, rgb.g, rgb.b)).team;
 }
 
 function computeIoU(a, b) {
@@ -2786,74 +3909,300 @@ function computeIoU(a, b) {
     return union > 0 ? inter / union : 0;
 }
 
-function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = performance.now()) {
-    const usedDet = new Set();
+// ============================================================
+// 2D CONSTANT-VELOCITY KALMAN FILTER + HUNGARIAN MATCHING
+// ============================================================
+// State x = [u, v, vu, vv] at the bottom-center foot point; decoupled 2x2 covariance per axis
+function createKalmanFoot(u, v) {
+    return {
+        u, v, vu: 0, vv: 0,
+        // High initial velocity variance (1.2 norm^2/s^2) so fast handball drives converge by frame 2!
+        pu: [0.0015, 0, 0, 1.2],
+        pv: [0.0015, 0, 0, 1.2]
+    };
+}
 
-    activeTracks.forEach(tr => {
-        let bestIdx = -1;
-        let bestScore = -1;
-        // Predict short-term centroid for faster handball matching
-        const predCx = tr.cx + (tr.vx || 0) * Math.min(0.15, dtSec);
-        const predCy = tr.cy + (tr.vy || 0) * Math.min(0.15, dtSec);
+function kalmanPredict1D(pos, vel, P, dt, qPos, qVel) {
+    const nPos = pos + vel * dt;
+    const nVel = vel;
+    const p00 = P[0] + dt * (P[1] + P[2]) + dt * dt * P[3] + qPos;
+    const p01 = P[1] + dt * P[3];
+    const p10 = P[2] + dt * P[3];
+    const p11 = P[3] + qVel;
+    return { pos: nPos, vel: nVel, P: [p00, p01, p10, p11] };
+}
 
-        detections.forEach((det, idx) => {
-            if (usedDet.has(idx)) return;
-            const iou = computeIoU(tr.bbox, det.bbox);
-            const dist = Math.hypot(predCx - det.cx, predCy - det.cy);
-            if (iou > 0.10 || dist < 0.16) {
-                const score = iou * 2.0 + Math.max(0, 1 - dist * 3.5);
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestIdx = idx;
+function kalmanUpdate1D(pos, vel, P, z, rMeas) {
+    const y = z - pos;
+    const S = P[0] + rMeas;
+    const invS = Math.abs(S) > 1e-9 ? (1 / S) : 0;
+    const K0 = P[0] * invS;
+    const K1 = P[2] * invS;
+    const uPos = pos + K0 * y;
+    const uVel = Math.max(-2.2, Math.min(2.2, vel + K1 * y));
+    const uP = [
+        (1 - K0) * P[0],
+        (1 - K0) * P[1],
+        P[2] - K1 * P[0],
+        P[3] - K1 * P[1]
+    ];
+    return { pos: uPos, vel: uVel, P: uP };
+}
+
+function kalmanPredictTrack(kf, dtSec) {
+    const dt = Math.max(0.015, Math.min(0.25, dtSec));
+    const qPos = 0.0005 * dt;
+    const qVel = 0.75 * dt;
+    const ru = kalmanPredict1D(kf.u, kf.vu, kf.pu, dt, qPos, qVel);
+    const rv = kalmanPredict1D(kf.v, kf.vv, kf.pv, dt, qPos, qVel);
+    kf.u = ru.pos; kf.vu = ru.vel; kf.pu = ru.P;
+    kf.v = rv.pos; kf.vv = rv.vel; kf.pv = rv.P;
+    return { u: kf.u, v: kf.v, vu: kf.vu, vv: kf.vv };
+}
+
+function kalmanUpdateTrack(kf, measU, measV) {
+    const rMeas = 0.0008;
+    const ru = kalmanUpdate1D(kf.u, kf.vu, kf.pu, measU, rMeas);
+    const rv = kalmanUpdate1D(kf.v, kf.vv, kf.pv, measV, rMeas);
+    kf.u = ru.pos; kf.vu = ru.vel; kf.pu = ru.P;
+    kf.v = rv.pos; kf.vv = rv.vel; kf.pv = rv.P;
+}
+
+// Exact Kuhn-Munkres (Hungarian) O(N^3) minimum-cost assignment for rectangular costMatrix [numRows][numCols]
+function solveHungarianAssignment(costMatrix, maxValidCost) {
+    const nRows = costMatrix.length;
+    const nCols = nRows ? costMatrix[0].length : 0;
+    if (!nRows || !nCols) return [];
+
+    const n = Math.max(nRows, nCols);
+    const BIG = 1e4;
+    const a = Array.from({ length: n + 1 }, () => new Float64Array(n + 1));
+    for (let i = 0; i < n; i++) {
+        for (let j = 0; j < n; j++) {
+            const c = (i < nRows && j < nCols && Number.isFinite(costMatrix[i][j])) ? costMatrix[i][j] : BIG;
+            a[i + 1][j + 1] = c > maxValidCost ? BIG : c;
+        }
+    }
+
+    const u = new Float64Array(n + 1);
+    const v = new Float64Array(n + 1);
+    const p = new Int32Array(n + 1);
+    const way = new Int32Array(n + 1);
+
+    for (let i = 1; i <= n; i++) {
+        p[0] = i;
+        let j0 = 0;
+        const minv = new Float64Array(n + 1).fill(Infinity);
+        const used = new Uint8Array(n + 1);
+        do {
+            used[j0] = 1;
+            const i0 = p[j0];
+            let delta = Infinity;
+            let j1 = 0;
+            for (let j = 1; j <= n; j++) {
+                if (used[j]) continue;
+                const cur = a[i0][j] - u[i0] - v[j];
+                if (cur < minv[j]) {
+                    minv[j] = cur;
+                    way[j] = j0;
+                }
+                if (minv[j] < delta) {
+                    delta = minv[j];
+                    j1 = j;
                 }
             }
+            for (let j = 0; j <= n; j++) {
+                if (used[j]) {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+        } while (p[j0] !== 0);
+
+        do {
+            const j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+        } while (j0 !== 0);
+    }
+
+    const matches = [];
+    for (let j = 1; j <= nCols; j++) {
+        const i = p[j];
+        if (i >= 1 && i <= nRows) {
+            const cost = costMatrix[i - 1][j - 1];
+            if (Number.isFinite(cost) && cost <= maxValidCost) {
+                matches.push([i - 1, j - 1]);
+            }
+        }
+    }
+    return matches;
+}
+
+function updateTracksWithKalmanAndHungarian(detections, dtSec = 0.056, nowMs = performance.now(), forceConfirm = false) {
+    const dt = Math.max(0.02, Math.min(0.25, dtSec));
+    const UNMATCHABLE_COST = 999;
+    const MAX_MATCH_COST = 1.65;
+
+    // 1. Predict next bottom-center foot position & shifted bbox for every active track using its 2D Kalman state
+    const predicted = activeTracks.map(tr => {
+        if (!tr.kf) {
+            const initFoot = getTrackFootUV(tr, false);
+            tr.kf = createKalmanFoot(initFoot.u, initFoot.v);
+        }
+        const prevFootU = Number.isFinite(tr.footU) ? tr.footU : tr.kf.u;
+        const prevFootV = Number.isFinite(tr.footV) ? tr.footV : tr.kf.v;
+        const pred = kalmanPredictTrack(tr.kf, dt);
+        const du = pred.u - prevFootU;
+        const dv = pred.v - prevFootV;
+        const predBbox = {
+            x: tr.bbox.x + du,
+            y: tr.bbox.y + dv,
+            w: tr.bbox.w,
+            h: tr.bbox.h
+        };
+        return { u: pred.u, v: pred.v, vu: pred.vu, vv: pred.vv, predBbox, prevFootU, prevFootV };
+    });
+
+    // 2. Build combined cost matrix: predicted foot distance + predicted bbox IoU + HSV similarity + momentum vector lock
+    const matchedTracks = new Set();
+    const usedDet = new Set();
+
+    if (activeTracks.length > 0 && detections.length > 0) {
+        const costMatrix = activeTracks.map((tr, tIdx) => {
+            const pred = predicted[tIdx];
+            const speed = Math.hypot(pred.vu, pred.vv);
+            // Allow slightly wider gate while coasting through short 1-3 frame cross occlusions
+            const maxFootGate = 0.16 + Math.min(0.10, tr.missedFrames * 0.025);
+
+            return detections.map(det => {
+                const detU = Number.isFinite(det.footU) ? det.footU : (det.bbox.x + det.bbox.w / 2);
+                const detV = Number.isFinite(det.footV) ? det.footV : (det.bbox.y + det.bbox.h);
+                const footDist = Math.hypot(pred.u - detU, pred.v - detV);
+                const iou = computeIoU(pred.predBbox, det.bbox);
+
+                if (footDist > maxFootGate && iou < 0.08) return UNMATCHABLE_COST;
+
+                const hsvCost = (tr.hsv && det.hsv) ? hsvJerseyDistance(tr.hsv, det.hsv) : 0.2;
+
+                // Momentum direction penalty: prevents ID swaps when two same-jersey players cross in opposite directions!
+                let dirPenalty = 0;
+                if ((tr.hits || 0) >= 2 && speed > 0.18) {
+                    const dispU = detU - pred.prevFootU;
+                    const dispV = detV - pred.prevFootV;
+                    const dispMag = Math.hypot(dispU, dispV);
+                    if (dispMag > 0.012) {
+                        const cosSim = (dispU * pred.vu + dispV * pred.vv) / (dispMag * speed);
+                        if (cosSim < -0.25) dirPenalty = 0.85; // opposite momentum vector!
+                        else if (cosSim > 0.4) dirPenalty = -0.08;
+                    }
+                }
+
+                return Math.max(0, (footDist / 0.14) * 0.58 + (1 - iou) * 0.24 + hsvCost * 0.18 + dirPenalty);
+            });
         });
 
-        if (bestIdx >= 0) {
-            usedDet.add(bestIdx);
-            const det = detections[bestIdx];
+        const assignments = solveHungarianAssignment(costMatrix, MAX_MATCH_COST);
+
+        assignments.forEach(([tIdx, dIdx]) => {
+            matchedTracks.add(tIdx);
+            usedDet.add(dIdx);
+
+            const tr = activeTracks[tIdx];
+            const pred = predicted[tIdx];
+            const det = detections[dIdx];
             const detFootU = Number.isFinite(det.footU) ? det.footU : (det.bbox.x + det.bbox.w / 2);
             const detFootV = Number.isFinite(det.footV) ? det.footV : (det.bbox.y + det.bbox.h);
-            const prevFootU = Number.isFinite(tr.footU) ? tr.footU : (tr.bbox.x + tr.bbox.w / 2);
-            const prevFootV = Number.isFinite(tr.footV) ? tr.footV : (tr.bbox.y + tr.bbox.h);
 
-            // Exponentially smoothed velocity (clamped to avoid spikes)
-            const rawVx = Math.max(-1.2, Math.min(1.2, (det.bbox.x - tr.bbox.x) / dtSec));
-            const rawVy = Math.max(-1.2, Math.min(1.2, (det.bbox.y - tr.bbox.y) / dtSec));
-            const rawVFootU = Math.max(-1.2, Math.min(1.2, (detFootU - prevFootU) / dtSec));
-            const rawVFootV = Math.max(-1.2, Math.min(1.2, (detFootV - prevFootV) / dtSec));
-            tr.vx = (tr.vx || 0) * 0.55 + rawVx * 0.45;
-            tr.vy = (tr.vy || 0) * 0.55 + rawVy * 0.45;
-            tr.vFootU = (tr.vFootU || 0) * 0.55 + rawVFootU * 0.45;
-            tr.vFootV = (tr.vFootV || 0) * 0.55 + rawVFootV * 0.45;
+            // Bootstrap initial velocity on 2nd hit so Kalman momentum locks immediately before back-crosses!
+            if ((tr.hits || 0) === 1 && dt > 0.01) {
+                const bootVu = Math.max(-2.0, Math.min(2.0, (detFootU - pred.prevFootU) / dt));
+                const bootVv = Math.max(-2.0, Math.min(2.0, (detFootV - pred.prevFootV) / dt));
+                tr.kf.u = detFootU;
+                tr.kf.v = detFootV;
+                tr.kf.vu = bootVu;
+                tr.kf.vv = bootVv;
+            } else {
+                kalmanUpdateTrack(tr.kf, detFootU, detFootV);
+            }
+
+            tr.vFootU = tr.kf.vu;
+            tr.vFootV = tr.kf.vv;
+            tr.vx = tr.kf.vu;
+            tr.vy = tr.kf.vv;
 
             tr.bbox = det.bbox;
-            tr.footU = detFootU;
-            tr.footV = detFootV;
+            tr.footU = tr.kf.u;
+            tr.footV = tr.kf.v;
             tr.cx = det.cx;
             tr.cy = det.cy;
+            tr.score = Number.isFinite(det.score) ? det.score : (tr.score || 0.75);
             tr.rgb = det.rgb;
+            if (det.hsv) {
+                tr.hsv = tr.hsv
+                    ? {
+                        h: det.hsv.h,
+                        s: tr.hsv.s * 0.45 + det.hsv.s * 0.55,
+                        v: tr.hsv.v * 0.45 + det.hsv.v * 0.55
+                    }
+                    : det.hsv;
+            }
             tr.suggestedTeam = det.suggestedTeam;
+            tr.rawIsReferee = Boolean(det.isReferee);
+
+            // Track consecutive frames inside either 6m goal crease for automatic #1 GK lock
+            const courtPt = projectToCourtCoords(tr.footU, tr.footV);
+            const dTop = distanceToGoalMouth(courtPt, true);
+            const dBot = distanceToGoalMouth(courtPt, false);
+            const in6m = Math.min(dTop, dBot) <= 84;
+            tr.gkCreaseFrames = in6m ? Math.min(30, (tr.gkCreaseFrames || 0) + 1) : 0;
+
+            // Preserve GK override if this track is inside 6m with a contrasting GK jersey
+            tr.isReferee = Boolean(det.isReferee) && !(in6m && Boolean(det.isReferee)) && !trackBindings[tr.trackId]?.gkLock;
+
             tr.missedFrames = 0;
             tr.hits = (tr.hits || 1) + 1;
             tr.lastUpdatePerfMs = nowMs;
-        } else {
-            tr.missedFrames++;
-            // Dampen velocity while undetected
-            tr.vx = (tr.vx || 0) * 0.6;
-            tr.vy = (tr.vy || 0) * 0.6;
-            tr.vFootU = (tr.vFootU || 0) * 0.6;
-            tr.vFootV = (tr.vFootV || 0) * 0.6;
+        });
+    }
+
+    // 3. Coast unmatched tracks along their Kalman momentum vector during short occlusions (8-12 frames)
+    activeTracks.forEach((tr, tIdx) => {
+        if (matchedTracks.has(tIdx)) return;
+        tr.missedFrames++;
+        if (tr.kf) {
+            tr.kf.vu *= 0.88;
+            tr.kf.vv *= 0.88;
+            tr.footU = Math.max(0.01, Math.min(0.99, tr.kf.u));
+            tr.footV = Math.max(0.02, Math.min(0.99, tr.kf.v));
+            tr.vFootU = tr.kf.vu;
+            tr.vFootV = tr.kf.vv;
+            tr.vx = tr.kf.vu;
+            tr.vy = tr.kf.vv;
+            tr.bbox = {
+                x: Math.max(0, Math.min(1 - tr.bbox.w, tr.footU - tr.bbox.w / 2)),
+                y: Math.max(0, Math.min(1 - tr.bbox.h, tr.footV - tr.bbox.h)),
+                w: tr.bbox.w,
+                h: tr.bbox.h
+            };
         }
     });
 
-    // Spawn new tracks for unmatched detections (require hits >= 3 to confirm)
+    // 4. Spawn new Kalman-initialized tracks for unmatched detections
     detections.forEach((det, idx) => {
         if (usedDet.has(idx)) return;
         const detFootU = Number.isFinite(det.footU) ? det.footU : (det.bbox.x + det.bbox.w / 2);
         const detFootV = Number.isFinite(det.footV) ? det.footV : (det.bbox.y + det.bbox.h);
+        const courtPt = projectToCourtCoords(detFootU, detFootV);
+        const in6m = Math.min(distanceToGoalMouth(courtPt, true), distanceToGoalMouth(courtPt, false)) <= 84;
+        const rawRef = Boolean(det.isReferee);
+
         activeTracks.push({
             trackId: `T${nextTrackSeq++}`,
+            kf: createKalmanFoot(detFootU, detFootV),
             bbox: det.bbox,
             smoothBbox: { ...det.bbox },
             footU: detFootU,
@@ -2866,17 +4215,20 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
             cy: det.cy,
             vx: 0,
             vy: 0,
+            score: Number.isFinite(det.score) ? det.score : 0.75,
             rgb: det.rgb,
+            hsv: det.hsv || (det.rgb ? rgbToHsv(det.rgb.r, det.rgb.g, det.rgb.b) : null),
             suggestedTeam: det.suggestedTeam,
+            rawIsReferee: rawRef,
+            isReferee: rawRef && !in6m,
+            gkCreaseFrames: in6m ? (forceConfirm ? 2 : 1) : 0,
             missedFrames: 0,
-            hits: 1,
+            hits: forceConfirm ? MIN_CONFIRM_HITS : 1,
             lastUpdatePerfMs: nowMs
         });
     });
 
-    // Handle lost tracks:
-    //  - AUTO bindings: release after a few missed frames, token holds its last known position
-    //  - MANUAL bindings: keep the lock, mark Off-Camera after ~1.5s, re-show when re-detected
+    // 5. Occlusion coasting window (AUTO_RELEASE_MISSED_FRAMES = 10 frames) & Off-Camera handling
     let offFrameChanged = false;
     activeTracks.forEach(tr => {
         const bound = trackBindings[tr.trackId];
@@ -2885,7 +4237,7 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
 
         if (!bound.manual) {
             if (tr.missedFrames >= AUTO_RELEASE_MISSED_FRAMES) {
-                delete tokenTargets[key]; // stop gliding; keep last known position
+                delete tokenTargets[key]; // stop gliding; hold last known position
                 delete trackBindings[tr.trackId];
             }
             return;
@@ -2901,10 +4253,11 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
         }
     });
 
-    // Clean up stale/expired tracks & orphaned bindings so leftover markers never pile up
+    // Keep coasting tracks alive for 10 frames so occluded back-cross players smoothly re-acquire their ID!
     activeTracks = activeTracks.filter(tr => {
         const isBound = Boolean(trackBindings[tr.trackId]);
-        const keep = tr.missedFrames < (isBound ? 28 : 6);
+        const maxCoast = isBound ? 28 : ((tr.hits || 0) >= MIN_CONFIRM_HITS ? AUTO_RELEASE_MISSED_FRAMES : 4);
+        const keep = tr.missedFrames < maxCoast;
         if (!keep && isBound) {
             const b = trackBindings[tr.trackId];
             delete tokenTargets[playerKey(b.team, b.nomor)];
@@ -2918,9 +4271,12 @@ function updateTracksWithIoUAndCentroid(detections, dtSec = 0.08, nowMs = perfor
         renderRosters();
     }
 
-    // Automatic track -> roster assignment (reuses the 14 roster tokens only)
+    // Automatic track -> roster assignment (GK lock + 7v7 cap + HSV clustering + phase badge)
     autoAssignTracksToRoster();
 }
+
+// Keep backwards-compatible alias
+const updateTracksWithIoUAndCentroid = updateTracksWithKalmanAndHungarian;
 
 function smoothAndRenderTracks() {
     let needFullTokenRebuild = false;
@@ -3019,11 +4375,14 @@ function openTrackBindModal(trackId) {
 
     const infoEl = document.getElementById('bind-track-info');
     const rgbStr = tr?.rgb ? `rgb(${tr.rgb.r},${tr.rgb.g},${tr.rgb.b})` : '#64748B';
-    const sugName = tr?.suggestedTeam === 'A'
-        ? trackerState.teamA.name
-        : tr?.suggestedTeam === 'B'
-            ? trackerState.teamB.name
-            : 'Netral / Tidak Dikenali';
+    const sugSide = tr?.isReferee ? null : (tr?.autoTeam || tr?.suggestedTeam || null);
+    const sugName = tr?.isReferee
+        ? 'UNASSIGNED / REFEREE'
+        : sugSide === 'A'
+            ? trackerState.teamA.name
+            : sugSide === 'B'
+                ? trackerState.teamB.name
+                : 'UNASSIGNED / REFEREE';
     infoEl.innerHTML = `
         <span>Track ID: <strong>${escapeHtml(trackId)}</strong> | Dugaan Tim: <strong>${escapeHtml(sugName)}</strong></span>
         <span style="display:inline-flex;align-items:center;gap:5px;">
