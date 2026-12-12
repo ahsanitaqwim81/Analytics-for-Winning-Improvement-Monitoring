@@ -79,7 +79,7 @@ let trackerState = {
     events: [],           // [{ id, type, subtype, team, nomor, playerName, timeSec, matchClock, period, videoTime, note }]
     lastSubText: 'Belum ada pergantian pemain',
     showPaths: true,
-    showVideoMarkers: true,
+    showVideoMarkers: false,
     timelineFilter: 'ALL'
 };
 
@@ -778,12 +778,21 @@ function handleVideoFileSelect(e) {
     const url = URL.createObjectURL(file);
     const video = document.getElementById('tactical-video');
     currentVideoName = file.name;
-    // Reset transient AI tracks & FPS state for the newly loaded video
+    // Reset transient AI tracks, stray video pins & FPS state for the newly loaded video
     activeTracks = [];
     trackBindings = {};
     tokenTargets = {};
+    trackerState.videoMarkers = [];
+    trackerState.showVideoMarkers = false;
+    const markerStatusEl = document.getElementById('video-marker-status');
+    if (markerStatusEl) markerStatusEl.textContent = 'OFF';
+    document.getElementById('video-marker-overlay')?.classList.add('hidden-markers');
+    renderVideoMarkers();
     liveCourtPoints = [];
     liveCourtLocked = false;
+    liveCourtManualPinned = false;
+    draggingCourtCornerIdx = null;
+    hoveredCourtCornerIdx = null;
     courtAnchorBgSig = null;
     lastLiveCourtDetectMs = 0;
     lastCameraMotionCheckMs = 0;
@@ -816,8 +825,12 @@ function bindVideoEvents() {
 
     video.addEventListener('seeked', () => {
         if (trackerState.mode === 'video') {
-            if (liveCourtEnabled) runLiveCourtDetectionFromVideo();
+            // Clear old transient tracks on timeline seek so stale badges never linger from an earlier timestamp
+            releaseAllAutoBindings();
+            activeTracks = activeTracks.filter(tr => Boolean(trackBindings[tr.trackId]?.manual));
+            if (liveCourtEnabled) runLiveCourtDetectionFromVideo(false);
             if (autoTrackEnabled) runDetectionFrame(true);
+            else renderAIOverlayCanvas();
         }
     });
 
@@ -893,7 +906,8 @@ function toggleVideoFullscreen() {
 }
 
 function handleVideoOverlayClick(e) {
-    if (!trackerState.showVideoMarkers) return;
+    // Never drop numbered pins automatically when Marker Visual is OFF, during calibration, or while Auto-Track is ON
+    if (!trackerState.showVideoMarkers || calibrationMode || autoTrackEnabled) return;
     const overlay = document.getElementById('video-marker-overlay');
     const rect = overlay.getBoundingClientRect();
     const xPct = ((e.clientX - rect.left) / rect.width) * 100;
@@ -1464,11 +1478,12 @@ let yoloLetterboxCtx = null;
 // Browser-only YOLOv8n / YOLO11n ONNX Runtime Web configuration (with graceful COCO-SSD fallback)
 const YOLO_MODEL_CONFIG = {
     candidatePaths: ['./models/yolov8n.onnx', './models/yolo11n.onnx'],
-    inputSize: 320,
-    confThreshold: 0.34,
+    inputSize: 416,
+    confThreshold: 0.30,
     iouThreshold: 0.45,
-    maxDetections: 22
+    maxDetections: 26
 };
+const COCO_CONF_THRESHOLD = 0.28; // Lowered person confidence threshold so far-court players are reliably detected
 
 let isModelLoading = false;
 let autoTrackEnabled = false;
@@ -1483,11 +1498,15 @@ let currentVideoName = 'default';
 let calibrationScope = 'half_top';
 let flipGoalOrientation = false; // In 'full' mode, false = left goal -> Top, true = left goal -> Bottom
 
-let calibrationPoints = []; // [{ u, v }] manual 4-point calibration (1:FarGoal, 2:NearGoal, 3:NearOpp, 4:FarOpp)
-let liveCourtEnabled = false;   // [🟢 Live AI Lapangan: ON/OFF]
-let liveCourtPoints = [];       // [{ u, v }] auto-detected & locked/smoothed 4-point court polygon
-let liveCourtLocked = false;    // Detect-Once & Lock flag: locks homography while camera is static
-let courtAnchorBgSig = null;    // Downscaled arena perimeter luminance signature for camera-motion check
+let calibrationPoints = []; // [{ u, v }] manual 4-point calibration (0:FarLeft, 1:NearLeft, 2:NearRight, 3:FarRight)
+let liveCourtEnabled = false;       // [🟢 Live AI Lapangan: ON/OFF]
+let liveCourtPoints = [];           // [{ u, v }] auto-detected & locked/smoothed 4-point perspective trapezoid
+let liveCourtLocked = false;        // Detect-Once & Lock flag: locks homography while camera is static
+let liveCourtManualPinned = false;  // True after user manually drags a locked corner to fine-tune floor alignment
+let hoveredCourtCornerIdx = null;   // 0..3 when pointer hovers over a draggable trapezoid corner handle
+let draggingCourtCornerIdx = null;  // 0..3 while user is actively dragging a trapezoid corner handle
+let suppressOverlayClickUntil = 0;  // Timestamp guard so releasing a corner drag never triggers a stray click
+let courtAnchorBgSig = null;        // Downscaled arena perimeter luminance signature for camera-motion check
 let lastLiveCourtDetectMs = 0;
 let lastCameraMotionCheckMs = 0;
 const LIVE_COURT_INTERVAL_MS = 500;
@@ -1495,8 +1514,10 @@ const CAMERA_MOTION_CHECK_MS = 1000; // Lightweight ~1s background shift check
 const CAMERA_PAN_THRESHOLD = 16.0;   // Mean perimeter luminance shift indicating genuine camera pan/shake
 const CAMERA_LOCK_THRESHOLD = 10.0;  // Re-lock threshold once camera stabilizes
 
-let homographyMatrix = null;    // Video (u, v) -> Vertical Court (X, Y)
-let invHomographyMatrix = null; // Vertical Court (X, Y) -> Video (u, v) for floor grid overlay
+let normHomographyMatrix = null;    // Video (u, v) -> Normalized 2D Court (nx, ny) in [0..1] x [0..1]
+let invNormHomographyMatrix = null; // Normalized 2D Court (nx, ny) in [0..1] x [0..1] -> Video (u, v)
+let homographyMatrix = null;        // Video (u, v) -> Vertical Court SVG (X: 10..290, Y: 10..550)
+let invHomographyMatrix = null;     // Vertical Court SVG (X, Y) -> Video (u, v)
 
 let offscreenCanvas = null;
 let offscreenCtx = null;
@@ -1539,8 +1560,67 @@ function initAICalibrationAndOverlay() {
 
     const wrap = document.getElementById('video-player-wrap');
     if (wrap && wrap.addEventListener) {
+        // Capture-phase mousedown/touchstart for direct dragging of any of the 4 court trapezoid corners
+        const onPointerDownCorner = (clientX, clientY, e) => {
+            if (trackerState.mode !== 'video') return false;
+            if (e.target && e.target.closest && e.target.closest('.tt-video-overlay-toolbar, .tt-calibration-banner')) return false;
+            const cornerIdx = findCourtCornerAtClientPoint(clientX, clientY);
+            if (cornerIdx < 0) return false;
+            const targetQuad = getEditableCourtQuadArray();
+            if (!targetQuad || targetQuad.length !== 4) return false;
+
+            // Ensure canonical [0:TL, 1:BL, 2:BR, 3:TR] order before drag begins
+            const canon = canonicalizeCalibrationQuad(targetQuad);
+            const clickedPt = targetQuad[cornerIdx];
+            let canonIdx = 0, bestD = Infinity;
+            canon.forEach((cp, idx) => {
+                const d = Math.hypot(cp.u - clickedPt.u, cp.v - clickedPt.v);
+                if (d < bestD) { bestD = d; canonIdx = idx; }
+            });
+            for (let i = 0; i < 4; i++) targetQuad[i] = { u: canon[i].u, v: canon[i].v };
+
+            draggingCourtCornerIdx = canonIdx;
+            hoveredCourtCornerIdx = canonIdx;
+            wrap.classList.add('court-corner-dragging');
+            wrap.classList.remove('court-corner-hover');
+            e.preventDefault();
+            e.stopPropagation();
+            renderAIOverlayCanvas();
+            return true;
+        };
+
+        wrap.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            onPointerDownCorner(e.clientX, e.clientY, e);
+        }, true);
+
+        wrap.addEventListener('touchstart', (e) => {
+            const t = e.touches?.[0];
+            if (!t) return;
+            onPointerDownCorner(t.clientX, t.clientY, e);
+        }, { capture: true, passive: false });
+
         wrap.addEventListener('mousemove', (e) => {
-            if (calibrationMode || !autoTrackEnabled || trackerState.mode !== 'video') {
+            if (draggingCourtCornerIdx !== null) return;
+            if (trackerState.mode !== 'video') return;
+
+            // 1. Check hover on any of the 4 draggable trapezoid corners first
+            const cIdx = findCourtCornerAtClientPoint(e.clientX, e.clientY);
+            if (cIdx !== hoveredCourtCornerIdx) {
+                hoveredCourtCornerIdx = cIdx >= 0 ? cIdx : null;
+                wrap.classList.toggle('court-corner-hover', hoveredCourtCornerIdx !== null);
+                renderAIOverlayCanvas();
+            }
+            if (hoveredCourtCornerIdx !== null) {
+                if (hoveredTrackId !== null) {
+                    hoveredTrackId = null;
+                    wrap.classList.remove('ai-track-hover');
+                }
+                return;
+            }
+
+            // 2. Otherwise check hover on player foot-ring markers
+            if (calibrationMode || !autoTrackEnabled) {
                 if (hoveredTrackId !== null) {
                     hoveredTrackId = null;
                     wrap.classList.remove('ai-track-hover');
@@ -1555,15 +1635,29 @@ function initAICalibrationAndOverlay() {
                 renderAIOverlayCanvas();
             }
         });
+
         wrap.addEventListener('mouseleave', () => {
+            let dirty = false;
             if (hoveredTrackId !== null) {
                 hoveredTrackId = null;
                 wrap.classList.remove('ai-track-hover');
-                renderAIOverlayCanvas();
+                dirty = true;
             }
+            if (hoveredCourtCornerIdx !== null && draggingCourtCornerIdx === null) {
+                hoveredCourtCornerIdx = null;
+                wrap.classList.remove('court-corner-hover');
+                dirty = true;
+            }
+            if (dirty) renderAIOverlayCanvas();
         });
+
         // Capture-phase click so clicking a foot-ring / stick opens bind modal instead of dropping a pin
         wrap.addEventListener('click', (e) => {
+            if (performance.now() < suppressOverlayClickUntil) {
+                e.stopPropagation();
+                e.preventDefault();
+                return;
+            }
             if (calibrationMode || !autoTrackEnabled || trackerState.mode !== 'video') return;
             if (e.target && e.target.closest && e.target.closest('.tt-video-overlay-toolbar, .tt-calibration-banner')) return;
             const hit = findTrackAtClientPoint(e.clientX, e.clientY);
@@ -1578,10 +1672,142 @@ function initAICalibrationAndOverlay() {
         }, true);
     }
 
+    // Window-level drag move & release so corner fine-tuning stays smooth even near video borders
+    const onWindowDragMove = (clientX, clientY) => {
+        if (draggingCourtCornerIdx === null) return;
+        const targetQuad = getEditableCourtQuadArray();
+        const wrapEl = document.getElementById('video-player-wrap');
+        if (!targetQuad || targetQuad.length !== 4 || !wrapEl) return;
+        const wRect = wrapEl.getBoundingClientRect();
+        const { rx, ry, rw, rh } = getRenderedVideoRect();
+        const u = Math.max(0.01, Math.min(0.99, (clientX - wRect.left - rx) / Math.max(1, rw)));
+        const v = Math.max(0.04, Math.min(0.99, (clientY - wRect.top - ry) / Math.max(1, rh)));
+
+        targetQuad[draggingCourtCornerIdx] = { u, v };
+        // Preserve exact corner index order mid-drag while updating inverse-homography perspective lines live!
+        rebuildHomographyMatrices(true);
+        reprojectVisibleBoundTracks();
+        renderAIOverlayCanvas();
+    };
+
+    const onWindowDragEnd = () => {
+        if (draggingCourtCornerIdx === null) return;
+        draggingCourtCornerIdx = null;
+        suppressOverlayClickUntil = performance.now() + 220;
+        const wrapEl = document.getElementById('video-player-wrap');
+        if (wrapEl) wrapEl.classList.remove('court-corner-dragging');
+        finalizeDraggedCourtTrapezoid();
+    };
+
+    window.addEventListener('mousemove', (e) => onWindowDragMove(e.clientX, e.clientY));
+    window.addEventListener('touchmove', (e) => {
+        if (draggingCourtCornerIdx === null) return;
+        const t = e.touches?.[0];
+        if (t) {
+            e.preventDefault();
+            onWindowDragMove(t.clientX, t.clientY);
+        }
+    }, { passive: false });
+    window.addEventListener('mouseup', onWindowDragEnd);
+    window.addEventListener('touchend', onWindowDragEnd);
+
     window.addEventListener('resize', () => {
         renderAIOverlayCanvas();
     });
     loadSavedCalibration();
+}
+
+function getEditableCourtQuadArray() {
+    if (calibrationMode) {
+        return calibrationPoints.length === 4 ? calibrationPoints : null;
+    }
+    if (liveCourtEnabled && liveCourtPoints.length === 4) {
+        return liveCourtPoints;
+    }
+    if (calibrationPoints.length === 4 && (autoTrackEnabled || liveCourtEnabled)) {
+        return calibrationPoints;
+    }
+    return null;
+}
+
+function findCourtCornerAtClientPoint(clientX, clientY) {
+    const quad = getEditableCourtQuadArray();
+    const wrap = document.getElementById('video-player-wrap');
+    if (!quad || quad.length !== 4 || !wrap) return -1;
+    const wRect = wrap.getBoundingClientRect();
+    const px = clientX - wRect.left;
+    const py = clientY - wRect.top;
+    const { rx, ry, rw, rh } = getRenderedVideoRect();
+
+    let bestIdx = -1;
+    let bestDist = 19; // 19px grab radius around each corner handle
+    quad.forEach((pt, idx) => {
+        const cx = rx + pt.u * rw;
+        const cy = ry + pt.v * rh;
+        const d = Math.hypot(px - cx, py - cy);
+        if (d < bestDist) {
+            bestDist = d;
+            bestIdx = idx;
+        }
+    });
+    return bestIdx;
+}
+
+function reprojectVisibleBoundTracks() {
+    let anyUpdated = false;
+    activeTracks.forEach(tr => {
+        const bound = trackBindings[tr.trackId];
+        if (!bound || tr.missedFrames > 2) return;
+        const pt = getTrackFootCourtPoint(tr, true);
+        if (!pt) return;
+        const key = playerKey(bound.team, bound.nomor);
+        if (isPlayerManuallyLocked(key)) return;
+        tokenTargets[key] = { x: pt.x, y: pt.y };
+        if (trackerState.tokenPositions[key]) {
+            trackerState.tokenPositions[key].x = pt.x;
+            trackerState.tokenPositions[key].y = pt.y;
+            updateCourtTokenTransform(key, pt.x, pt.y);
+            anyUpdated = true;
+        }
+    });
+    if (anyUpdated) renderCourtPaths();
+}
+
+function finalizeDraggedCourtTrapezoid() {
+    const targetQuad = getEditableCourtQuadArray();
+    if (!targetQuad || targetQuad.length !== 4) return;
+    const canon = canonicalizeCalibrationQuad(targetQuad);
+    for (let i = 0; i < 4; i++) targetQuad[i] = { u: canon[i].u, v: canon[i].v };
+
+    if (liveCourtEnabled && targetQuad === liveCourtPoints) {
+        // Re-lock immediately after user fine-tunes any corner!
+        liveCourtLocked = true;
+        liveCourtManualPinned = true;
+        // Refresh background camera-motion signature on current video frame
+        try {
+            const video = document.getElementById('tactical-video');
+            if (video && video.readyState >= 2 && offscreenCanvas && offscreenCtx) {
+                const tw = DETECTION_CANVAS_W;
+                const th = Math.max(140, Math.round(tw * ((video.videoHeight || 270) / (video.videoWidth || 480))));
+                if (offscreenCanvas.width !== tw) offscreenCanvas.width = tw;
+                if (offscreenCanvas.height !== th) offscreenCanvas.height = th;
+                offscreenCtx.drawImage(video, 0, 0, tw, th);
+                const imgData = offscreenCtx.getImageData(0, 0, tw, th).data;
+                courtAnchorBgSig = sampleArenaBackgroundSignature(imgData, tw, th);
+            }
+        } catch (e) { /* keep existing signature */ }
+        // Persist fine-tuned trapezoid so it survives mode toggles & reloads
+        calibrationPoints = liveCourtPoints.map(p => ({ u: p.u, v: p.v }));
+        saveCalibrationToStorage();
+        updateLiveCourtButtonUI();
+    } else {
+        saveCalibrationToStorage();
+    }
+
+    rebuildHomographyMatrices(false);
+    reprojectVisibleBoundTracks();
+    renderAIOverlayCanvas();
+    showToast('📐 Trapesium lapangan disesuaikan & langsung dikunci 🔒');
 }
 
 function getCalibrationKey() {
@@ -1603,42 +1829,62 @@ function polygonSignedArea2(pts) {
     return sum;
 }
 
-// Compute 90°-rotated destination corners on Vertical Full Court (X: 10..290, Y: 10..550)
-// Point order clicked on horizontal video:
-//   1: Far Goal Corner, 2: Near Goal Corner, 3: Near Midline/Opposite, 4: Far Midline/Opposite
-function getCalibrationDstCorners(srcPts) {
-    let yGoal, yOpp;
-    if (calibrationScope === 'half_top') {
-        yGoal = 10;  // normY = 0.0 (Top Goal)
-        yOpp  = 280; // normY = 0.5 (Center Line)
-    } else if (calibrationScope === 'half_bottom') {
-        yGoal = 550; // normY = 1.0 (Bottom Goal)
-        yOpp  = 280; // normY = 0.5 (Center Line)
-    } else {
-        // Full Court
-        yGoal = flipGoalOrientation ? 550 : 10;
-        yOpp  = flipGoalOrientation ? 10  : 550;
+// Canonicalize any 4 clicked/detected court corners in horizontal video space into:
+//   [0: Far-Left (TL), 1: Near-Left (BL), 2: Near-Right (BR), 3: Far-Right (TR)]
+// Guarantees Left Edge (0->1) is ALWAYS the Left Goal side and Right Edge (3->2) is ALWAYS Midline/Opposite,
+// preventing twisted/rotated homographies regardless of the order the 4 corners were clicked.
+function canonicalizeCalibrationQuad(pts) {
+    if (!Array.isArray(pts) || pts.length !== 4) return pts;
+    for (let i = 0; i < 4; i++) {
+        if (!pts[i] || !Number.isFinite(pts[i].u) || !Number.isFinite(pts[i].v)) return pts;
     }
+    const byU = pts.map(p => ({ u: p.u, v: p.v })).sort((a, b) => (a.u - b.u) || (a.v - b.v));
+    const leftPair = [byU[0], byU[1]].sort((a, b) => a.v - b.v);   // [Far-Left (smaller v), Near-Left (larger v)]
+    const rightPair = [byU[2], byU[3]].sort((a, b) => a.v - b.v);  // [Far-Right (smaller v), Near-Right (larger v)]
+    return [
+        leftPair[0],  // 0: Sudut Atas Garis Gawang Kiri (Far-Left)
+        leftPair[1],  // 1: Sudut Bawah Garis Gawang Kiri (Near-Left)
+        rightPair[1], // 2: Sudut Bawah Garis Tengah / Lawan Kanan (Near-Right)
+        rightPair[0]  // 3: Sudut Atas Garis Tengah / Lawan Kanan (Far-Right)
+    ];
+}
 
-    // Match polygon winding (CCW when goal is on left of video, CW when goal is on right)
-    // so horizontal videoX -> vertical courtY and depth videoY -> horizontal courtX with zero mirror/twist
-    const srcCCW = polygonSignedArea2(srcPts) <= 0;
-    const goalIsTop = yGoal < yOpp;
-    let xFar, xNear;
-    if (goalIsTop) {
-        xFar  = srcCCW ? 290 : 10;
-        xNear = srcCCW ? 10  : 290;
+// Compute 90°-rotated destination corners on Vertical Full Court (X: 10..290, Y: 10..550)
+// Input srcPts is canonicalized [0: Far-Left, 1: Near-Left, 2: Near-Right, 3: Far-Right]:
+//   - Left Edge of video (0, 1) -> Active Goal Line (Top Goal Y=10 when Gawang: ATAS, Bottom Goal Y=550 when Gawang: BAWAH)
+//   - Right Edge of video (3, 2) -> Center Line Y=280 (half-court) or Opposite Goal (full-court)
+// Compute 90°-rotated destination corners in normalized 2D court space (nx, ny) in [0..1] x [0..1]
+//   nx: 0.0 (Left Sideline X=10) .. 1.0 (Right Sideline X=290)
+//   ny: 0.0 (Top Goal Y=10) .. 0.5 (Center Line Y=280) .. 1.0 (Bottom Goal Y=550)
+function getCalibrationDstNormCorners() {
+    const atBottom = isPrimaryGoalAtBottom();
+    let nyLeftGoal, nyRightOpp;
+    if (calibrationScope === 'half_top') {
+        nyLeftGoal = 0.0;
+        nyRightOpp = 0.5;
+    } else if (calibrationScope === 'half_bottom') {
+        nyLeftGoal = 1.0;
+        nyRightOpp = 0.5;
     } else {
-        xFar  = srcCCW ? 10  : 290;
-        xNear = srcCCW ? 290 : 10;
+        nyLeftGoal = atBottom ? 1.0 : 0.0;
+        nyRightOpp = atBottom ? 0.0 : 1.0;
     }
+    const nxFar  = atBottom ? 0.0 : 1.0;
+    const nxNear = atBottom ? 1.0 : 0.0;
 
     return [
-        { x: xFar,  y: yGoal }, // 1: Sudut Atas Garis Gawang
-        { x: xNear, y: yGoal }, // 2: Sudut Bawah Garis Gawang
-        { x: xNear, y: yOpp  }, // 3: Sudut Bawah Garis Tengah / Lawan
-        { x: xFar,  y: yOpp  }  // 4: Sudut Atas Garis Tengah / Lawan
+        { x: nxFar,  y: nyLeftGoal }, // 0: Far-Left Goal Corner
+        { x: nxNear, y: nyLeftGoal }, // 1: Near-Left Goal Corner
+        { x: nxNear, y: nyRightOpp }, // 2: Near-Right Midline / Opposite Corner
+        { x: nxFar,  y: nyRightOpp }  // 3: Far-Right Midline / Opposite Corner
     ];
+}
+
+function getCalibrationDstCorners(srcPts) {
+    return getCalibrationDstNormCorners().map(p => ({
+        x: 10 + p.x * 280,
+        y: 10 + p.y * 540
+    }));
 }
 
 // Active 4-point court polygon: Manual calibration overrides when calibrating or when Live AI Court is OFF;
@@ -1659,24 +1905,67 @@ function isValidQuad(pts) {
     for (let i = 0; i < 4; i++) {
         if (!pts[i] || !Number.isFinite(pts[i].u) || !Number.isFinite(pts[i].v)) return false;
     }
-    return Math.abs(polygonSignedArea2(pts)) > 0.015;
+    return Math.abs(polygonSignedArea2(pts)) > 0.010;
 }
 
-function rebuildHomographyMatrices() {
-    const activePts = getActiveCourtPolygon();
+// Exact analytic 3x3 cofactor/adjugate inverse of homography H (Normalized Court [0..1]^2 -> Video [0..1]^2)
+function invertHomography3x3(H) {
+    if (!Array.isArray(H) || H.length !== 9) return null;
+    const [h0, h1, h2, h3, h4, h5, h6, h7, h8] = H;
+    const i0 =  (h4 * h8 - h5 * h7);
+    const i1 = -(h1 * h8 - h2 * h7);
+    const i2 =  (h1 * h5 - h2 * h4);
+    const i3 = -(h3 * h8 - h5 * h6);
+    const i4 =  (h0 * h8 - h2 * h6);
+    const i5 = -(h0 * h5 - h2 * h3);
+    const i6 =  (h3 * h7 - h4 * h6);
+    const i7 = -(h0 * h7 - h1 * h6);
+    const i8 =  (h0 * h4 - h1 * h3);
+
+    const det = h0 * i0 + h1 * i3 + h2 * i6;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-11) return null;
+
+    const rawInv = [i0, i1, i2, i3, i4, i5, i6, i7, i8];
+    // Normalize homogeneous scale so wInv(0.5, 0.5) === +1.0 across the court plane
+    const wMid = rawInv[6] * 0.5 + rawInv[7] * 0.5 + rawInv[8];
+    const scale = Math.abs(wMid) > 1e-9 ? (1 / wMid) : (1 / det);
+    const inv = rawInv.map(v => v * scale);
+    return inv.every(Number.isFinite) ? inv : null;
+}
+
+function rebuildHomographyMatrices(preserveOrder = false) {
+    const rawPts = getActiveCourtPolygon();
+    const activePts = (Array.isArray(rawPts) && rawPts.length === 4 && !preserveOrder)
+        ? canonicalizeCalibrationQuad(rawPts)
+        : rawPts;
     if (isValidQuad(activePts)) {
-        const dst = getCalibrationDstCorners(activePts);
-        homographyMatrix = computeHomography(activePts, dst);
-        invHomographyMatrix = homographyMatrix
-            ? computeHomography(
-                dst.map(p => ({ u: p.x, v: p.y })),
-                activePts.map(p => ({ x: p.u, y: p.v }))
-            )
-            : null;
-    } else {
-        homographyMatrix = null;
-        invHomographyMatrix = null;
+        const dstNorm = getCalibrationDstNormCorners();
+        const rawNormH = computeHomography(activePts, dstNorm);
+        if (rawNormH) {
+            // Normalize H by w at the floor centroid so w > 0 across the entire court floor
+            // even on low-angle gym cameras whose horizon vanishing point lies inside the video frame!
+            const cu = (activePts[0].u + activePts[1].u + activePts[2].u + activePts[3].u) * 0.25;
+            const cv = (activePts[0].v + activePts[1].v + activePts[2].v + activePts[3].v) * 0.25;
+            const wCentroid = rawNormH[6] * cu + rawNormH[7] * cv + rawNormH[8];
+            const hScale = Math.abs(wCentroid) > 1e-8 ? (1 / wCentroid) : 1;
+            normHomographyMatrix = rawNormH.map(val => val * hScale);
+            invNormHomographyMatrix = invertHomography3x3(normHomographyMatrix);
+
+            // Keep SVG-scaled homography matrices synchronized for compatibility
+            const [n0, n1, n2, n3, n4, n5, n6, n7, n8] = normHomographyMatrix;
+            homographyMatrix = [
+                280 * n0 + 10 * n6, 280 * n1 + 10 * n7, 280 * n2 + 10 * n8,
+                540 * n3 + 10 * n6, 540 * n4 + 10 * n7, 540 * n5 + 10 * n8,
+                n6, n7, n8
+            ];
+            invHomographyMatrix = invNormHomographyMatrix;
+            return;
+        }
     }
+    normHomographyMatrix = null;
+    invNormHomographyMatrix = null;
+    homographyMatrix = null;
+    invHomographyMatrix = null;
 }
 
 function updateGoalOrientationUI() {
@@ -1728,6 +2017,7 @@ function setCalibrationScope(nextScope) {
 
     rebuildHomographyMatrices();
     saveCalibrationToStorage();
+    updateGoalOrientationUI();
     if (prevBottom !== nowBottom) {
         reflectActiveTokensVertically();
     }
@@ -1756,6 +2046,7 @@ function flipCourtGoalOrientation() {
 
     rebuildHomographyMatrices();
     saveCalibrationToStorage();
+    updateGoalOrientationUI();
     if (prevBottom !== nowBottom) {
         reflectActiveTokensVertically();
     }
@@ -1775,7 +2066,7 @@ function loadSavedCalibration() {
         if (entry && entry.v2 && Array.isArray(entry.points)) {
             calibrationScope = ['half_top', 'half_bottom', 'full'].includes(entry.scope) ? entry.scope : 'half_top';
             flipGoalOrientation = Boolean(entry.flipGoal);
-            calibrationPoints = entry.points.length === 4 ? entry.points : [];
+            calibrationPoints = entry.points.length === 4 ? canonicalizeCalibrationQuad(entry.points) : [];
         } else {
             calibrationPoints = [];
         }
@@ -1894,15 +2185,17 @@ function toggleLiveCourtTracking() {
             if (banner) banner.style.display = 'none';
         }
         liveCourtLocked = false;
+        liveCourtManualPinned = false;
         courtAnchorBgSig = null;
         runLiveCourtDetectionFromVideo(true);
         updateLiveCourtButtonUI();
         startTrackingLoop();
         showToast(liveCourtLocked
-            ? '🟢 AI Lapangan terdeteksi & DIKUNCI (0 jitter selama kamera statis)'
-            : '🟢 Live AI Lapangan aktif: Mendeteksi batas lapangan...');
+            ? '🟢 Trapesium lantai terdeteksi & DIKUNCI (geser 4 sudut untuk fine-tune)'
+            : '🟢 Live AI Lapangan aktif: Mendeteksi trapesium lantai...');
     } else {
         liveCourtLocked = false;
+        liveCourtManualPinned = false;
         courtAnchorBgSig = null;
         updateLiveCourtButtonUI();
         if (!autoTrackEnabled) stopTrackingLoop();
@@ -1995,51 +2288,77 @@ function updateLiveCourtFromOffscreen(ctx, w, h, forceRecalibrate = false) {
     // Detect-Once & Lock guard: if homography is already locked and not forced, check ~1s camera motion!
     if (liveCourtLocked && !forceRecalibrate && liveCourtPoints.length === 4 && courtAnchorBgSig) {
         const camShift = computeArenaCameraShift(courtAnchorBgSig, currentBgSig);
-        if (camShift < CAMERA_PAN_THRESHOLD) {
-            // Static camera -> keep homography 100% locked (zero tactical map jitter!)
+        const panThresh = liveCourtManualPinned ? (CAMERA_PAN_THRESHOLD * 1.65) : CAMERA_PAN_THRESHOLD;
+        if (camShift < panThresh) {
+            // Static camera -> keep homography 100% locked (zero tactical map jitter & preserves user corner tweaks!)
             return true;
         }
         // Genuine camera pan / shake detected -> unlock for smooth recalibration!
         liveCourtLocked = false;
+        liveCourtManualPinned = false;
         updateLiveCourtButtonUI();
     }
 
-    // 1. Sample central playing floor seed patch to estimate dominant court floor RGB
-    const rs = [], gs = [], bs = [];
-    const x0 = Math.floor(w * 0.26), x1 = Math.floor(w * 0.74);
-    const y0 = Math.floor(h * 0.40), y1 = Math.floor(h * 0.80);
+    // 1. Sample ONLY the LOWER playing floor seed region (v: 0.56..0.86) — strictly ignoring walls, ceiling & bleachers!
+    const rs = [], gs = [], bs = [], hs = [], ss = [];
+    const x0 = Math.floor(w * 0.25), x1 = Math.floor(w * 0.75);
+    const y0 = Math.floor(h * 0.56), y1 = Math.floor(h * 0.86);
     for (let y = y0; y <= y1; y += 4) {
         for (let x = x0; x <= x1; x += 4) {
             const idx = (y * w + x) * 4;
             const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
             const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            if (lum < 20 || lum > 235) continue; // skip black borders & bright white paint lines
+            if (lum < 22 || lum > 235) continue; // skip black letterbox borders & bright white paint lines
             rs.push(r); gs.push(g); bs.push(b);
+            const hsv = rgbToHsv(r, g, b);
+            hs.push(hsv.h); ss.push(hsv.s);
         }
     }
-    if (rs.length < 24) return false;
+    if (rs.length < 20) return false;
     rs.sort((a, b) => a - b);
     gs.sort((a, b) => a - b);
     bs.sort((a, b) => a - b);
+    hs.sort((a, b) => a - b);
+    ss.sort((a, b) => a - b);
     const floorR = medianOfSorted(rs);
     const floorG = medianOfSorted(gs);
     const floorB = medianOfSorted(bs);
+    const floorH = medianOfSorted(hs);
+    const floorS = medianOfSorted(ss);
+
+    // Detect wooden / neutral indoor gym floor (warm wood hue 14°..56° or low-to-mid saturation < 0.45)
+    // vs high-saturation synthetic blue/teal sports floor. On wooden gyms, walls & bleachers share warm tones,
+    // so we restrict the far floor horizon strictly to the lower floor half (v >= 0.40)!
+    const isWoodOrNeutralGym = (floorS < 0.45) || (floorH >= 14 && floorH <= 56);
+    const minFarFloorV = isWoodOrNeutralGym ? 0.40 : 0.20;
 
     const dists = [];
-    for (let y = y0; y <= y1; y += 6) {
-        for (let x = x0; x <= x1; x += 6) {
+    for (let y = y0; y <= y1; y += 5) {
+        for (let x = x0; x <= x1; x += 5) {
             const idx = (y * w + x) * 4;
             dists.push(Math.hypot(imgData[idx] - floorR, imgData[idx + 1] - floorG, imgData[idx + 2] - floorB));
         }
     }
     dists.sort((a, b) => a - b);
     const mad = medianOfSorted(dists);
-    const floorTol = Math.max(38, Math.min(72, mad * 2.3 + 26));
+    const floorTol = isWoodOrNeutralGym
+        ? Math.max(28, Math.min(54, mad * 2.0 + 18))
+        : Math.max(36, Math.min(68, mad * 2.2 + 24));
 
+    const lumAt = (px, py) => {
+        const idx = (py * w + px) * 4;
+        return 0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2];
+    };
     const isFloorAt = (px, py) => {
         const idx = (py * w + px) * 4;
         const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
-        return Math.hypot(r - floorR, g - floorG, b - floorB) <= floorTol;
+        if (Math.hypot(r - floorR, g - floorG, b - floorB) > floorTol) return false;
+        if (isWoodOrNeutralGym && floorS > 0.12) {
+            const hsv = rgbToHsv(r, g, b);
+            const dh = Math.min(Math.abs(hsv.h - floorH), 360 - Math.abs(hsv.h - floorH));
+            if (dh > 26 || Math.abs(hsv.s - floorS) > 0.26) return false;
+        }
+        return true;
     };
     const isBrightLineAt = (px, py) => {
         const idx = (py * w + px) * 4;
@@ -2048,44 +2367,69 @@ function updateLiveCourtFromOffscreen(ctx, w, h, forceRecalibrate = false) {
         return (0.299 * r + 0.587 * g + 0.114 * b) >= 178 && (mx - mn) <= 62;
     };
 
-    // 2. Scan 16 vertical strips to locate Far Sideline (top) & Near Sideline (bottom)
-    const numStrips = 16;
+    // 2. BOTTOM-UP Floor Raycast from guaranteed lower floor (v = 0.70) UPWARD to minFarFloorV:
+    //    Stops immediately at the wall/bleacher baseboard or far sideline instead of latching onto upper walls!
+    const numStrips = 18;
     const topPts = [], botPts = [];
-    const scanYMin = Math.floor(h * 0.14);
+    const pySeed = Math.floor(h * 0.70);
+    const scanYMin = Math.floor(h * minFarFloorV);
     const scanYMax = Math.floor(h * 0.96);
 
     for (let s = 0; s < numStrips; s++) {
-        const u = 0.05 + (0.90 * (s + 0.5)) / numStrips;
-        const px = Math.min(w - 2, Math.max(1, Math.round(u * w)));
-        let firstFloorY = -1, lastFloorY = -1;
+        const u = 0.08 + (0.84 * (s + 0.5)) / numStrips;
+        const px = Math.min(w - 3, Math.max(2, Math.round(u * w)));
 
-        for (let py = scanYMin; py <= scanYMax - 6; py += 2) {
-            let hits = 0;
-            for (let k = 0; k < 6; k += 2) {
-                if (isFloorAt(px, py + k)) hits++;
-            }
-            if (hits >= 2) {
-                if (firstFloorY < 0) firstFloorY = py;
-                lastFloorY = py + 4;
+        // March UPWARD from lower floor seed toward far sideline / wall base
+        let farY = pySeed;
+        let nonFloorStreak = 0;
+        for (let py = pySeed; py >= scanYMin + 4; py -= 2) {
+            const floorHere = isFloorAt(px, py) || isBrightLineAt(px, py);
+            if (!floorHere) {
+                nonFloorStreak++;
+                if (nonFloorStreak >= 2) break;
+            } else {
+                nonFloorStreak = 0;
+                // Check for horizontal wall-baseboard / bleacher-step discontinuity right above py
+                const gradJump = Math.abs(lumAt(px, py - 3) - lumAt(px, Math.min(h - 2, py + 3)));
+                if (gradJump > 26 && !isFloorAt(px, py - 4) && !isFloorAt(px, py - 7)) {
+                    farY = py;
+                    break;
+                }
+                farY = py;
             }
         }
-        if (firstFloorY > 0 && lastFloorY > firstFloorY && (lastFloorY - firstFloorY) >= h * 0.24) {
-            // Snap to bright white sideline paint near floor edge if present
-            for (let dy = -5; dy <= 5; dy++) {
-                const ty = Math.max(1, Math.min(h - 2, firstFloorY + dy));
-                if (isBrightLineAt(px, ty)) { firstFloorY = ty; break; }
+
+        // March DOWNWARD from lower floor seed toward near sideline / bottom of frame
+        let nearY = pySeed;
+        nonFloorStreak = 0;
+        for (let py = pySeed; py <= scanYMax - 3; py += 2) {
+            const floorHere = isFloorAt(px, py) || isBrightLineAt(px, py);
+            if (!floorHere) {
+                nonFloorStreak++;
+                if (nonFloorStreak >= 2) break;
+            } else {
+                nonFloorStreak = 0;
+                nearY = py + 2;
             }
-            for (let dy = 5; dy >= -5; dy--) {
-                const by = Math.max(1, Math.min(h - 2, lastFloorY + dy));
-                if (isBrightLineAt(px, by)) { lastFloorY = by; break; }
+        }
+
+        if (nearY > farY && (nearY - farY) >= h * 0.18) {
+            // Snap within ±5px to painted white far/near sidelines if visible
+            for (let dy = 5; dy >= -4; dy--) {
+                const ty = Math.max(scanYMin, Math.min(h - 3, farY + dy));
+                if (isBrightLineAt(px, ty) && !isFloorAt(px, Math.max(1, ty - 5))) { farY = ty; break; }
             }
-            topPts.push({ u, v: firstFloorY / h });
-            botPts.push({ u, v: lastFloorY / h });
+            for (let dy = -5; dy <= 4; dy++) {
+                const by = Math.max(2, Math.min(h - 2, nearY + dy));
+                if (isBrightLineAt(px, by)) { nearY = by; break; }
+            }
+            topPts.push({ u, v: Math.max(minFarFloorV, farY / h) });
+            botPts.push({ u, v: Math.min(0.96, nearY / h) });
         }
     }
     if (topPts.length < 5) return false;
 
-    const fitLineUV = (pts, maxSlope = 0.18) => {
+    const fitLineUV = (pts, minV, maxV, maxSlope = 0.12) => {
         const mid = pts.length >> 1;
         const leftV = medianOfSorted(pts.slice(0, mid).map(p => p.v).sort((a, b) => a - b));
         const rightV = medianOfSorted(pts.slice(mid).map(p => p.v).sort((a, b) => a - b));
@@ -2093,46 +2437,54 @@ function updateLiveCourtFromOffscreen(ctx, w, h, forceRecalibrate = false) {
         const rightU = pts[mid + ((pts.length - mid) >> 1)].u;
         const rawSlope = (rightU > leftU) ? (rightV - leftV) / (rightU - leftU) : 0;
         const slope = Math.max(-maxSlope, Math.min(maxSlope, rawSlope));
-        const vCenter = (leftV + rightV) * 0.5;
+        const vCenter = Math.max(minV, Math.min(maxV, (leftV + rightV) * 0.5));
         const uCenter = (leftU + rightU) * 0.5;
         const v0 = vCenter - slope * uCenter;
-        return u => Math.max(0.04, Math.min(0.98, v0 + slope * u));
+        return u => Math.max(minV, Math.min(maxV, v0 + slope * u));
     };
 
-    const vFarFn = fitLineUV(topPts, 0.18);
-    const vNearFn = fitLineUV(botPts, 0.18);
+    const vFarFn = fitLineUV(topPts, minFarFloorV, 0.68, 0.12);
+    const vFarMid = vFarFn(0.5);
+    const vNearFn = fitLineUV(botPts, Math.max(vFarMid + 0.22, 0.78), 0.96, 0.10);
+    const vNearMid = vNearFn(0.5);
 
-    // 3. Scan horizontal chords across court depth to locate Left (Goal) & Right (Midline/Opposite) edges
+    // 3. Scan horizontal chords across floor depth & fit a TRUE 4-CORNER PERSPECTIVE TRAPEZOID
+    //    (narrower top edge along far sideline, wider bottom edge near camera!)
     const leftUs = [], rightUs = [];
     const numChords = 10;
     for (let c = 0; c < numChords; c++) {
-        const t = 0.10 + (0.80 * c) / (numChords - 1);
-        const vMid = vFarFn(0.5) * (1 - t) + vNearFn(0.5) * t;
+        const t = 0.08 + (0.84 * c) / (numChords - 1); // 0 = far sideline, 1 = near sideline
+        const vMid = vFarMid * (1 - t) + vNearMid * t;
         const py = Math.max(2, Math.min(h - 3, Math.round(vMid * h)));
 
-        // Left edge scan (u = 0.01 .. 0.44)
+        // Left floor/line edge scan (prefer painted goal/endline inside u: 0.03..0.42 if present, else floor boundary)
         let uL = 0.03;
-        for (let px = Math.floor(w * 0.01); px <= Math.floor(w * 0.44); px += 2) {
-            if (isFloorAt(px, py) && isFloorAt(Math.min(w - 1, px + 3), py)) {
+        let foundFloorL = false;
+        for (let px = Math.floor(w * 0.02); px <= Math.floor(w * 0.44); px += 2) {
+            if (!foundFloorL && isFloorAt(px, py) && isFloorAt(Math.min(w - 1, px + 3), py)) {
                 uL = px / w;
-                for (let dx = -4; dx <= 6; dx++) {
-                    const lx = Math.max(1, Math.min(w - 2, px + dx));
-                    if (isBrightLineAt(lx, py)) { uL = lx / w; break; }
-                }
+                foundFloorL = true;
+            }
+            if (foundFloorL && px <= Math.floor(w * 0.34) && isBrightLineAt(px, py) && isFloorAt(Math.min(w - 1, px + 5), py)) {
+                uL = px / w;
                 break;
             }
+            if (foundFloorL && px > Math.floor((uL + 0.04) * w)) break;
         }
-        // Right edge scan (u = 0.99 .. 0.56)
+
+        // Right floor/line edge scan
         let uR = 0.97;
-        for (let px = Math.floor(w * 0.99); px >= Math.floor(w * 0.56); px -= 2) {
-            if (isFloorAt(px, py) && isFloorAt(Math.max(0, px - 3), py)) {
+        let foundFloorR = false;
+        for (let px = Math.floor(w * 0.98); px >= Math.floor(w * 0.56); px -= 2) {
+            if (!foundFloorR && isFloorAt(px, py) && isFloorAt(Math.max(0, px - 3), py)) {
                 uR = px / w;
-                for (let dx = 4; dx >= -6; dx--) {
-                    const rx = Math.max(1, Math.min(w - 2, px + dx));
-                    if (isBrightLineAt(rx, py)) { uR = rx / w; break; }
-                }
+                foundFloorR = true;
+            }
+            if (foundFloorR && px >= Math.floor(w * 0.66) && isBrightLineAt(px, py) && isFloorAt(Math.max(0, px - 5), py)) {
+                uR = px / w;
                 break;
             }
+            if (foundFloorR && px < Math.floor((uR - 0.04) * w)) break;
         }
         leftUs.push({ t, u: uL });
         rightUs.push({ t, u: uR });
@@ -2144,16 +2496,37 @@ function updateLiveCourtFromOffscreen(ctx, w, h, forceRecalibrate = false) {
     let uFarRight  = medianOfSorted(rightUs.slice(0, halfC).map(p => p.u).sort((a, b) => a - b));
     let uNearRight = medianOfSorted(rightUs.slice(halfC).map(p => p.u).sort((a, b) => a - b));
 
-    // Enforce perspective sanity so quad never collapses
-    if (uFarRight - uFarLeft < 0.36) { uFarLeft = Math.min(uFarLeft, 0.16); uFarRight = Math.max(uFarRight, 0.84); }
-    if (uNearRight - uNearLeft < 0.44) { uNearLeft = Math.min(uNearLeft, 0.06); uNearRight = Math.max(uNearRight, 0.94); }
+    // Enforce perspective trapezoid geometry:
+    // Low-angle sideline cameras compress floorSpan = (vNearMid - vFarMid) and require strong keystone taper
+    // (narrower top edge at far sideline, wider bottom edge near camera — NEVER a flat rectangle!)
+    uNearLeft  = Math.max(0.02, Math.min(0.18, uNearLeft));
+    uNearRight = Math.min(0.98, Math.max(0.82, uNearRight));
 
-    const rawQuad = [
-        { u: uFarLeft,   v: vFarFn(uFarLeft)   }, // 1: Far Goal Corner
-        { u: uNearLeft,  v: vNearFn(uNearLeft) }, // 2: Near Goal Corner
-        { u: uNearRight, v: vNearFn(uNearRight) }, // 3: Near Midline/Opposite
-        { u: uFarRight,  v: vFarFn(uFarRight)  }  // 4: Far Midline/Opposite
-    ];
+    const floorSpan = Math.max(0.18, vNearMid - vFarMid);
+    const minSideTaper = isWoodOrNeutralGym
+        ? Math.max(0.13, Math.min(0.22, 0.27 - floorSpan * 0.25))
+        : Math.max(0.07, Math.min(0.18, 0.23 - floorSpan * 0.24));
+
+    if (uFarLeft < uNearLeft + minSideTaper) {
+        uFarLeft = Math.min(0.36, uNearLeft + minSideTaper);
+    }
+    if (uFarRight > uNearRight - minSideTaper) {
+        uFarRight = Math.max(0.64, uNearRight - minSideTaper);
+    }
+
+    // Ensure healthy non-degenerate top/bottom trapezoid widths
+    if (uFarRight - uFarLeft < 0.32) { uFarLeft = 0.22; uFarRight = 0.78; }
+    if (uNearRight - uNearLeft < Math.max(0.50, (uFarRight - uFarLeft) + 0.14)) {
+        uNearLeft = Math.max(0.02, uFarLeft - minSideTaper);
+        uNearRight = Math.min(0.98, uFarRight + minSideTaper);
+    }
+
+    const rawQuad = canonicalizeCalibrationQuad([
+        { u: uFarLeft,   v: vFarFn(uFarLeft)   }, // 0: Far-Left Goal Corner (narrower top edge)
+        { u: uNearLeft,  v: vNearFn(uNearLeft) }, // 1: Near-Left Goal Corner (wider bottom edge)
+        { u: uNearRight, v: vNearFn(uNearRight) }, // 2: Near-Right Midline/Opposite (wider bottom edge)
+        { u: uFarRight,  v: vFarFn(uFarRight)  }  // 3: Far-Right Midline/Opposite (narrower top edge)
+    ]);
     if (!isValidQuad(rawQuad)) return false;
 
     // 4. Detect-Once & Lock OR smooth EMA glide during active camera pan
@@ -2200,9 +2573,9 @@ function updateCalibrationBannerText() {
 }
 
 function handleCalibrationClick(e) {
-    if (!calibrationMode) return;
+    if (!calibrationMode || performance.now() < suppressOverlayClickUntil) return;
     if (calibrationPoints.length >= 4) {
-        showToast('4 titik sudah lengkap. Klik Reset jika ingin mengulang.');
+        showToast('4 titik sudah aktif — geser langsung titik sudut untuk fine-tune atau klik Reset.');
         return;
     }
     const canvas = document.getElementById('ai-overlay-canvas');
@@ -2216,9 +2589,10 @@ function handleCalibrationClick(e) {
     calibrationPoints.push({ u, v });
 
     if (calibrationPoints.length === 4) {
+        calibrationPoints = canonicalizeCalibrationQuad(calibrationPoints);
         rebuildHomographyMatrices();
         saveCalibrationToStorage();
-        showToast('📐 Kalibrasi 4 titik tersimpan! Grid gawang & garis 6m/9m aktif.');
+        showToast('📐 Kalibrasi 4 titik tersimpan! Grid gawang kiri & garis 6m/9m aktif.');
     }
     updateCalibrationBannerText();
     renderCalibrationCanvas();
@@ -2278,45 +2652,87 @@ function findTrackAtClientPoint(clientX, clientY) {
     return best;
 }
 
-function projectCourtToVideoPx(courtX, courtY, vRect) {
-    if (!invHomographyMatrix) return null;
-    const h = invHomographyMatrix;
-    const w = h[6] * courtX + h[7] * courtY + h[8];
-    if (Math.abs(w) < 1e-6) return null;
-    const u = (h[0] * courtX + h[1] * courtY + h[2]) / w;
-    const v = (h[3] * courtX + h[4] * courtY + h[5]) / w;
+// Project normalized 2D court coordinates (nx, ny) in [0..1] x [0..1] directly into video pixel space
+// using the exact 3x3 inverse homography matrix (invNormHomographyMatrix).
+function projectNormCourtToVideoPx(nx, ny, vRect) {
+    if (!invNormHomographyMatrix || !Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+    const h = invNormHomographyMatrix;
+    const w = h[6] * nx + h[7] * ny + h[8];
+    if (!Number.isFinite(w) || Math.abs(w) < 1e-6) return null;
+    const u = (h[0] * nx + h[1] * ny + h[2]) / w;
+    const v = (h[3] * nx + h[4] * ny + h[5]) / w;
     if (!Number.isFinite(u) || !Number.isFinite(v)) return null;
-    return { x: vRect.rx + u * vRect.rw, y: vRect.ry + v * vRect.rh };
+    return { x: vRect.rx + u * vRect.rw, y: vRect.ry + v * vRect.rh, u, v };
 }
 
-function buildCourtGoalArcPoints(isTopGoal, radius) {
-    const yBase = isTopGoal ? 10 : 550;
+function projectCourtToVideoPx(courtX, courtY, vRect) {
+    return projectNormCourtToVideoPx((courtX - 10) / 280, (courtY - 10) / 540, vRect);
+}
+
+// Build 6m / 9m handball goal arc in normalized 2D court space (nx, ny) in [0..1] x [0..1]
+// (20m width -> nxPostL = 0.425, nxPostR = 0.575, rx = radiusMeters / 20, ry = (radiusMeters * 14) / 540)
+function buildNormGoalArcPoints(isTopGoal, radiusMeters) {
+    const nyBase = isTopGoal ? 0.0 : 1.0;
     const dir = isTopGoal ? 1 : -1;
+    const rx = radiusMeters / 20;          // 0.30 for 6m, 0.45 for 9m
+    const ry = (radiusMeters * 14) / 540;  // matches Vertical Full Court SVG geometry
+    const nxPostL = 0.425;                 // (129 - 10) / 280
+    const nxPostR = 0.575;                 // (171 - 10) / 280
     const pts = [];
-    // Left arc around left goalpost (129, yBase), clipped to left sideline X >= 10
-    const cosMinLeft = Math.max(-1, (10 - 129) / radius);
-    const thetaStart = Math.acos(cosMinLeft); // PI when radius=84 (6m), ~2.80 rad when radius=126 (9m)
-    const stepsArc = 10;
+
+    // Left arc wing around left goalpost (0.425, nyBase), clipped to left sideline nx >= 0.0
+    const cosMinLeft = Math.max(-1, (0.0 - nxPostL) / rx);
+    const thetaStart = Math.acos(cosMinLeft);
+    const stepsArc = 20;
     for (let i = 0; i <= stepsArc; i++) {
         const th = thetaStart - (thetaStart - Math.PI / 2) * (i / stepsArc);
-        pts.push({ x: 129 + radius * Math.cos(th), y: yBase + dir * radius * Math.sin(th) });
+        pts.push({
+            nx: Math.max(0, Math.min(1, nxPostL + rx * Math.cos(th))),
+            ny: Math.max(0, Math.min(1, nyBase + dir * ry * Math.sin(th)))
+        });
     }
-    // Straight 3m segment parallel to goal line (129..171)
-    for (let i = 1; i <= 3; i++) {
-        pts.push({ x: 129 + (42 * i) / 4, y: yBase + dir * radius });
+    // Straight 3m segment parallel to goal mouth (0.425 .. 0.575)
+    const stepsFlat = 8;
+    for (let i = 1; i < stepsFlat; i++) {
+        pts.push({
+            nx: nxPostL + ((nxPostR - nxPostL) * i) / stepsFlat,
+            ny: nyBase + dir * ry
+        });
     }
-    // Right arc around right goalpost (171, yBase), clipped to right sideline X <= 290
-    const cosMaxRight = Math.min(1, (290 - 171) / radius);
-    const thetaEnd = Math.acos(cosMaxRight); // 0 when radius=84 (6m), ~0.34 rad when radius=126 (9m)
+    // Right arc wing around right goalpost (0.575, nyBase), clipped to right sideline nx <= 1.0
+    const cosMaxRight = Math.min(1, (1.0 - nxPostR) / rx);
+    const thetaEnd = Math.acos(cosMaxRight);
     for (let i = 0; i <= stepsArc; i++) {
         const th = Math.PI / 2 - (Math.PI / 2 - thetaEnd) * (i / stepsArc);
-        pts.push({ x: 171 + radius * Math.cos(th), y: yBase + dir * radius * Math.sin(th) });
+        pts.push({
+            nx: Math.max(0, Math.min(1, nxPostR + rx * Math.cos(th))),
+            ny: Math.max(0, Math.min(1, nyBase + dir * ry * Math.sin(th)))
+        });
     }
     return pts;
 }
 
-function strokeProjectedPolyline(ctx, courtPts, vRect, closePoly = false) {
-    const pxPts = courtPts.map(p => projectCourtToVideoPx(p.x, p.y, vRect)).filter(Boolean);
+// Subdivide & project a polyline from normalized 2D court space (nx, ny) in [0..1]^2 via inverse homography
+function projectNormPolylineToPx(normPts, vRect, subdivideSteps = 1) {
+    if (!Array.isArray(normPts) || normPts.length < 2) return [];
+    const sampled = [];
+    for (let i = 0; i < normPts.length; i++) {
+        const a = normPts[i];
+        sampled.push(a);
+        if (subdivideSteps > 1 && i < normPts.length - 1) {
+            const b = normPts[i + 1];
+            for (let s = 1; s < subdivideSteps; s++) {
+                const t = s / subdivideSteps;
+                sampled.push({ nx: a.nx + (b.nx - a.nx) * t, ny: a.ny + (b.ny - a.ny) * t });
+            }
+        }
+    }
+    return sampled.map(p => projectNormCourtToVideoPx(p.nx, p.ny, vRect)).filter(Boolean);
+}
+
+function strokeProjectedNormPolyline(ctx, normPts, vRect, closePoly = false, subdivideSteps = 12) {
+    const loopPts = (closePoly && normPts.length >= 3) ? [...normPts, normPts[0]] : normPts;
+    const pxPts = projectNormPolylineToPx(loopPts, vRect, subdivideSteps);
     if (pxPts.length < 2) return null;
     ctx.beginPath();
     pxPts.forEach((p, idx) => {
@@ -2329,51 +2745,51 @@ function strokeProjectedPolyline(ctx, courtPts, vRect, closePoly = false) {
 }
 
 function drawCalibratedGoalZone(ctx, isTopGoal, vRect, alphaMul) {
-    const yGoal = isTopGoal ? 10 : 550;
+    const nyGoal = isTopGoal ? 0.0 : 1.0;
     const dir = isTopGoal ? 1 : -1;
     const accent = isTopGoal ? '#F59E0B' : '#14B8A6';
 
-    // 6m Goal Area Crease (filled translucent + solid arc)
-    const arc6m = buildCourtGoalArcPoints(isTopGoal, 84);
-    const poly6m = [{ x: 45, y: yGoal }, ...arc6m, { x: 255, y: yGoal }];
-    const px6m = poly6m.map(p => projectCourtToVideoPx(p.x, p.y, vRect)).filter(Boolean);
+    // 1. 6m Goal Area Crease projected from normalized (0..1, 0..1) court space -> flat perspective floor ellipse
+    const arc6m = buildNormGoalArcPoints(isTopGoal, 6);
+    const poly6m = [{ nx: 0.125, ny: nyGoal }, ...arc6m, { nx: 0.875, ny: nyGoal }];
+    const px6m = poly6m.map(p => projectNormCourtToVideoPx(p.nx, p.ny, vRect)).filter(Boolean);
     if (px6m.length >= 4) {
         ctx.save();
         ctx.beginPath();
         px6m.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
         ctx.closePath();
-        ctx.globalAlpha = 0.09 * alphaMul;
+        ctx.globalAlpha = 0.11 * alphaMul;
         ctx.fillStyle = accent;
         ctx.fill();
         ctx.restore();
     }
 
     ctx.save();
-    ctx.globalAlpha = 0.55 * alphaMul;
+    ctx.globalAlpha = 0.62 * alphaMul;
     ctx.strokeStyle = '#E2E8F0';
-    ctx.lineWidth = 1.4;
+    ctx.lineWidth = 1.5;
     if (ctx.setLineDash) ctx.setLineDash([]);
-    strokeProjectedPolyline(ctx, arc6m, vRect, false);
+    strokeProjectedNormPolyline(ctx, arc6m, vRect, false, 1);
 
-    // 7m Penalty Mark & 4m GK mark
-    const y7m = yGoal + dir * 98;
-    const y4m = yGoal + dir * 56;
-    strokeProjectedPolyline(ctx, [{ x: 142, y: y7m }, { x: 158, y: y7m }], vRect, false);
-    strokeProjectedPolyline(ctx, [{ x: 145, y: y4m }, { x: 155, y: y4m }], vRect, false);
+    // 2. 7m Penalty Mark & 4m Goalkeeper Restraining Line in normalized [0..1]^2 space
+    const ny7m = nyGoal + dir * (98 / 540);
+    const ny4m = nyGoal + dir * (56 / 540);
+    strokeProjectedNormPolyline(ctx, [{ nx: 0.47, ny: ny7m }, { nx: 0.53, ny: ny7m }], vRect, false, 4);
+    strokeProjectedNormPolyline(ctx, [{ nx: 0.482, ny: ny4m }, { nx: 0.518, ny: ny4m }], vRect, false, 4);
 
-    // 9m Free-Throw Dashed Arc
-    ctx.globalAlpha = 0.44 * alphaMul;
-    ctx.lineWidth = 1.25;
-    if (ctx.setLineDash) ctx.setLineDash([5, 4]);
-    const arc9m = buildCourtGoalArcPoints(isTopGoal, 126);
-    strokeProjectedPolyline(ctx, arc9m, vRect, false);
+    // 3. 9m Free-Throw Dashed Arc projected onto floor perspective
+    ctx.globalAlpha = 0.48 * alphaMul;
+    ctx.lineWidth = 1.3;
+    if (ctx.setLineDash) ctx.setLineDash([6, 4]);
+    const arc9m = buildNormGoalArcPoints(isTopGoal, 9);
+    strokeProjectedNormPolyline(ctx, arc9m, vRect, false, 1);
 
-    // Goal Mouth (3m posts X: 129..171 on goal line)
+    // 4. 3m Goal Mouth on Goal Line (nx: 0.425 .. 0.575)
     if (ctx.setLineDash) ctx.setLineDash([]);
-    ctx.globalAlpha = 0.85 * alphaMul;
+    ctx.globalAlpha = 0.90 * alphaMul;
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 2.4;
-    strokeProjectedPolyline(ctx, [{ x: 129, y: yGoal }, { x: 171, y: yGoal }], vRect, false);
+    ctx.lineWidth = 2.6;
+    strokeProjectedNormPolyline(ctx, [{ nx: 0.425, ny: nyGoal }, { nx: 0.575, ny: nyGoal }], vRect, false, 6);
     ctx.restore();
 }
 
@@ -2382,10 +2798,10 @@ function drawCalibratedCourtGrid(ctx, vRect) {
     const activePts = getActiveCourtPolygon();
     const isLivePoly = !calibrationMode && liveCourtEnabled && liveCourtPoints.length === 4;
     const ptsPx = activePts.map(p => ({ x: rx + p.u * rw, y: ry + p.v * rh }));
-    const alphaMul = calibrationMode ? 1.25 : (isLivePoly ? 0.85 : 0.72);
+    const alphaMul = calibrationMode ? 1.25 : (isLivePoly ? 0.92 : 0.78);
 
     // If < 4 points clicked so far, draw in-progress polygon & numbered handles
-    if (activePts.length < 4 || !invHomographyMatrix) {
+    if (activePts.length < 4 || !invNormHomographyMatrix) {
         if (!ptsPx.length) return;
         ctx.save();
         ctx.strokeStyle = '#F59E0B';
@@ -2410,60 +2826,75 @@ function drawCalibratedCourtGrid(ctx, vRect) {
         return;
     }
 
-    // Full 4-point calibrated / live-detected perspective court & goal alignment grid
-    ctx.save();
-    const yMin = calibrationScope === 'half_bottom' ? 280 : 10;
-    const yMax = calibrationScope === 'half_top' ? 280 : 550;
+    // TRUE 3D PERSPECTIVE FLOOR TRAPEZOID OVERLAY:
+    // Every court point is projected from normalized 2D court space (0..1, 0..1) via invNormHomographyMatrix!
+    const nyMin = calibrationScope === 'half_bottom' ? 0.5 : 0.0;
+    const nyMax = calibrationScope === 'half_top'    ? 0.5 : 1.0;
 
-    // Outer calibrated / live-detected court boundary
-    ctx.globalAlpha = (isLivePoly ? 0.52 : 0.36) * alphaMul;
-    ctx.strokeStyle = isLivePoly ? '#22C55E' : '#38BDF8';
-    ctx.lineWidth = isLivePoly ? 1.7 : 1.3;
-    if (ctx.setLineDash) ctx.setLineDash(isLivePoly ? [8, 4] : []);
-    strokeProjectedPolyline(ctx, [
-        { x: 10, y: yMin }, { x: 290, y: yMin },
-        { x: 290, y: yMax }, { x: 10, y: yMax }
-    ], vRect, true);
+    const perimeterNorm = [
+        { nx: 0.0, ny: nyMin },
+        { nx: 1.0, ny: nyMin },
+        { nx: 1.0, ny: nyMax },
+        { nx: 0.0, ny: nyMax }
+    ];
 
-    if (isLivePoly && ptsPx[0]) {
-        if (ctx.setLineDash) ctx.setLineDash([]);
-        ctx.globalAlpha = 0.88;
-        ctx.fillStyle = 'rgba(11, 27, 43, 0.88)';
-        const badgeTxt = liveCourtLocked ? '🟢 AI COURT 🔒 LOCKED' : '🟢 AI COURT (PANNING)';
-        ctx.fillRect(ptsPx[0].x + 4, Math.max(6, ptsPx[0].y - 18), 118, 14);
-        ctx.fillStyle = liveCourtLocked ? '#86EFAC' : '#FDE047';
-        ctx.font = '700 9.5px Barlow, sans-serif';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(badgeTxt, ptsPx[0].x + 8, Math.max(13, ptsPx[0].y - 11));
+    // 1. Translucent perspective floor surface carpet (strictly inside floor trapezoid, never on walls/bleachers)
+    const floorPolyPx = projectNormPolylineToPx([...perimeterNorm, perimeterNorm[0]], vRect, 12);
+    if (floorPolyPx.length >= 4) {
+        ctx.save();
+        ctx.beginPath();
+        floorPolyPx.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+        ctx.closePath();
+        ctx.globalAlpha = (isLivePoly ? 0.075 : 0.055) * alphaMul;
+        ctx.fillStyle = isLivePoly ? '#22C55E' : '#38BDF8';
+        ctx.fill();
+        ctx.restore();
     }
 
-    // Subtle longitudinal center axis guide (X = 150) for goal-to-midline symmetry check
-    ctx.globalAlpha = 0.22 * alphaMul;
+    ctx.save();
+    // 2. Perspective floor depth & lane grid lines (visibly foreshortened across the wooden gym floor!)
+    ctx.globalAlpha = 0.17 * alphaMul;
+    ctx.strokeStyle = isLivePoly ? '#86EFAC' : '#7DD3FC';
+    ctx.lineWidth = 1.0;
     if (ctx.setLineDash) ctx.setLineDash([4, 5]);
-    strokeProjectedPolyline(ctx, [{ x: 150, y: yMin }, { x: 150, y: yMax }], vRect, false);
+    [0.25, 0.50, 0.75].forEach(nxLane => {
+        strokeProjectedNormPolyline(ctx, [{ nx: nxLane, ny: nyMin }, { nx: nxLane, ny: nyMax }], vRect, false, 16);
+    });
+    const depthSteps = 4;
+    for (let s = 1; s < depthSteps; s++) {
+        const nyDepth = nyMin + ((nyMax - nyMin) * s) / depthSteps;
+        if (Math.abs(nyDepth - 0.5) < 0.01) continue;
+        strokeProjectedNormPolyline(ctx, [{ nx: 0.0, ny: nyDepth }, { nx: 1.0, ny: nyDepth }], vRect, false, 16);
+    }
 
-    // Center Line (Y = 280) & Center Circle arc
+    // 3. Outer tilted trapezoid sidelines & endlines projected from normalized (0..1, 0..1) court space
+    ctx.globalAlpha = (isLivePoly ? 0.65 : 0.48) * alphaMul;
+    ctx.strokeStyle = isLivePoly ? '#22C55E' : '#38BDF8';
+    ctx.lineWidth = isLivePoly ? 1.85 : 1.5;
+    if (ctx.setLineDash) ctx.setLineDash(isLivePoly ? [8, 4] : []);
+    strokeProjectedNormPolyline(ctx, perimeterNorm, vRect, true, 16);
+
+    // 4. Center Line (ny = 0.5) & Perspective-Foreshortened Center Circle (2m radius -> rx=0.10, ry=0.05)
     if (ctx.setLineDash) ctx.setLineDash([]);
-    ctx.globalAlpha = 0.42 * alphaMul;
+    ctx.globalAlpha = 0.46 * alphaMul;
     ctx.strokeStyle = '#E2E8F0';
-    ctx.lineWidth = 1.3;
-    strokeProjectedPolyline(ctx, [{ x: 10, y: 280 }, { x: 290, y: 280 }], vRect, false);
+    ctx.lineWidth = 1.35;
+    strokeProjectedNormPolyline(ctx, [{ nx: 0.0, ny: 0.5 }, { nx: 1.0, ny: 0.5 }], vRect, false, 16);
 
-    const circlePts = [];
-    for (let i = 0; i <= 24; i++) {
-        const th = (Math.PI * 2 * i) / 24;
-        const cy = 280 + 24 * Math.sin(th);
-        if (cy >= yMin - 1 && cy <= yMax + 1) {
-            circlePts.push({ x: 150 + 24 * Math.cos(th), y: cy });
+    const circleNormPts = [];
+    for (let i = 0; i <= 32; i++) {
+        const th = (Math.PI * 2 * i) / 32;
+        const cny = 0.5 + (24 / 540) * Math.sin(th);
+        if (cny >= nyMin - 0.002 && cny <= nyMax + 0.002) {
+            circleNormPts.push({ nx: 0.5 + (24 / 280) * Math.cos(th), ny: cny });
         }
     }
-    if (circlePts.length >= 2) {
-        strokeProjectedPolyline(ctx, circlePts, vRect, calibrationScope === 'full');
+    if (circleNormPts.length >= 2) {
+        strokeProjectedNormPolyline(ctx, circleNormPts, vRect, calibrationScope === 'full', 1);
     }
     ctx.restore();
 
-    // Draw 6m, 7m, 9m & Goal Mouth for visible goal(s)
+    // 5. Perspective 6m Goal Crease, 4m/7m Marks, 9m Dashed Arc & Goal Mouth for visible goal(s)
     if (calibrationScope === 'half_top' || calibrationScope === 'full') {
         drawCalibratedGoalZone(ctx, true, vRect, alphaMul);
     }
@@ -2471,35 +2902,77 @@ function drawCalibratedCourtGrid(ctx, vRect) {
         drawCalibratedGoalZone(ctx, false, vRect, alphaMul);
     }
 
-    // Highlight Goal Line edge (Point 1 -> Point 2) & show corner handles while calibrating
-    if (calibrationMode) {
+    // 6. Status badge + Interactive Draggable 4-Corner Handles (works in BOTH Live AI Court & Manual Calibration!)
+    const canonActive = canonicalizeCalibrationQuad(activePts);
+    const editableQuad = getEditableCourtQuadArray();
+    const cornerPx = (editableQuad || canonActive).map(p => ({ x: rx + p.u * rw, y: ry + p.v * rh }));
+
+    if (isLivePoly && cornerPx[0]) {
         ctx.save();
+        if (ctx.setLineDash) ctx.setLineDash([]);
+        ctx.globalAlpha = 0.90;
+        ctx.fillStyle = 'rgba(11, 27, 43, 0.90)';
+        const badgeTxt = draggingCourtCornerIdx !== null
+            ? '🟡 MENYESUAIKAN TRAPESIUM...'
+            : (liveCourtLocked
+                ? (liveCourtManualPinned ? '🟢 AI COURT 🔒 PINNED (Geser Sudut)' : '🟢 AI COURT 🔒 LOCKED (Geser Sudut)')
+                : '🟢 AI COURT (PANNING)');
+        const bw = ctx.measureText ? Math.max(150, ctx.measureText(badgeTxt).width + 14) : 172;
+        const bx = Math.max(6, Math.min(vRect.rx + rw - bw - 6, cornerPx[0].x));
+        const by = Math.max(6, cornerPx[0].y - 20);
+        ctx.fillRect(bx, by, bw, 15);
+        ctx.fillStyle = draggingCourtCornerIdx !== null ? '#FDE047' : (liveCourtLocked ? '#86EFAC' : '#FDE047');
+        ctx.font = '700 9.5px Barlow, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeTxt, bx + 6, by + 7.5);
+        ctx.restore();
+    }
+
+    // Draw grabbable corner handles whenever the 4-corner trapezoid is editable/visible
+    if (editableQuad && cornerPx.length === 4) {
+        ctx.save();
+        if (ctx.setLineDash) ctx.setLineDash([]);
+        // Highlight Active Left Goal Line edge (Corner 0 -> Corner 1)
+        ctx.globalAlpha = calibrationMode ? 0.95 : 0.72;
         ctx.strokeStyle = '#14B8A6';
-        ctx.lineWidth = 2.4;
+        ctx.lineWidth = calibrationMode ? 2.5 : 2.0;
         ctx.beginPath();
-        ctx.moveTo(ptsPx[0].x, ptsPx[0].y);
-        ctx.lineTo(ptsPx[1].x, ptsPx[1].y);
+        ctx.moveTo(cornerPx[0].x, cornerPx[0].y);
+        ctx.lineTo(cornerPx[1].x, cornerPx[1].y);
         ctx.stroke();
 
-        ptsPx.forEach((p, idx) => {
-            ctx.fillStyle = idx < 2 ? '#14B8A6' : '#F59E0B';
+        cornerPx.forEach((p, idx) => {
+            const isDragging = draggingCourtCornerIdx === idx;
+            const isHover = hoveredCourtCornerIdx === idx;
+            const rad = isDragging ? 8.5 : (isHover ? 7.8 : (calibrationMode ? 7.0 : 5.8));
+
+            ctx.globalAlpha = isDragging || isHover || calibrationMode ? 0.98 : 0.85;
+            ctx.fillStyle = isDragging ? '#FFFFFF' : (idx < 2 ? '#14B8A6' : '#F59E0B');
             ctx.beginPath();
-            ctx.arc(p.x, p.y, 7, 0, Math.PI * 2);
+            ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
             ctx.fill();
+
+            ctx.lineWidth = isDragging || isHover ? 2.0 : 1.2;
+            ctx.strokeStyle = isDragging || isHover ? '#FDE047' : '#06121C';
+            ctx.stroke();
+
             ctx.fillStyle = '#06121C';
-            ctx.font = 'bold 10px Barlow, sans-serif';
+            ctx.font = 'bold 9.5px Barlow, sans-serif';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(String(idx + 1), p.x, p.y);
+            ctx.fillText(String(idx + 1), p.x, p.y + 0.5);
 
-            const tag = CALIBRATION_POINT_TAGS[idx] || '';
-            if (tag) {
-                ctx.fillStyle = 'rgba(11, 27, 43, 0.85)';
-                const tw = ctx.measureText(tag).width + 8;
-                ctx.fillRect(p.x - tw / 2, p.y + 10, tw, 13);
-                ctx.fillStyle = '#F8FAFC';
-                ctx.font = '600 9.5px Barlow, sans-serif';
-                ctx.fillText(tag, p.x, p.y + 16.5);
+            if (calibrationMode || isDragging || isHover) {
+                const tag = CALIBRATION_POINT_TAGS[idx] || '';
+                if (tag) {
+                    ctx.font = '600 9.5px Barlow, sans-serif';
+                    const tw = ctx.measureText(tag).width + 8;
+                    ctx.fillStyle = 'rgba(11, 27, 43, 0.90)';
+                    ctx.fillRect(p.x - tw / 2, p.y + rad + 4, tw, 13);
+                    ctx.fillStyle = '#F8FAFC';
+                    ctx.fillText(tag, p.x, p.y + rad + 10.5);
+                }
             }
         });
         ctx.restore();
@@ -2535,38 +3008,69 @@ function renderAIOverlayCanvas() {
 
     if (!showTracks || !ctx.ellipse) return;
 
-    // 2. Lightweight Foot-Ring + Directional/Center Stick Pointer Markers
+    // 2. Lightweight Foot-Ring + Directional/Center Stick Pointer Markers (clean, non-overlapping, active court tracks only)
     ctx.save();
     ctx.font = '700 10.5px "Barlow Condensed", Barlow, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    activeTracks.forEach(tr => {
-        if (tr.missedFrames > 3 || (tr.hits || 0) < MIN_CONFIRM_HITS) return;
+    const expandedROI = activeCourtPts.length === 4 ? expandPolygonFromCentroid(activeCourtPts, 0.05) : null;
+
+    // Render bound/manual tracks first so they take label priority and never get obscured
+    const renderList = activeTracks
+        .filter(tr => {
+            if ((tr.hits || 0) < MIN_CONFIRM_HITS) return false;
+            const bound = trackBindings[tr.trackId];
+            // Hide lost/unassigned tracks immediately when lost so stray numbers never linger on screen
+            if (!bound && tr.missedFrames > 0) return false;
+            if (bound && tr.missedFrames > 1) return false;
+            if (!bound && tr.isReferee) return false;
+            const { u, v } = getTrackFootUV(tr, true);
+            if (!Number.isFinite(u) || !Number.isFinite(v) || u < 0.005 || u > 0.995 || v < 0.02 || v > 0.995) return false;
+            if (expandedROI && !isPointInPolygon(u, v, expandedROI)) return false;
+            return true;
+        })
+        .sort((a, b) => {
+            const ba = trackBindings[a.trackId];
+            const bb = trackBindings[b.trackId];
+            const pa = (ba ? (ba.manual ? 4 : 2) : 0) + (hoveredTrackId === a.trackId ? 3 : 0);
+            const pb = (bb ? (bb.manual ? 4 : 2) : 0) + (hoveredTrackId === b.trackId ? 3 : 0);
+            return pb - pa;
+        });
+
+    const drawnFootCenters = [];
+    const drawnBadges = [];
+
+    renderList.forEach(tr => {
         const bound = trackBindings[tr.trackId];
         const isHovered = hoveredTrackId === tr.trackId;
         const { fx, fy, radX, radY, stemLen, badgeY } = getTrackStickMetrics(tr, vRect);
         if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(radX) || !Number.isFinite(radY) || radX <= 0 || radY <= 0) return;
 
-        const isRef = !bound && Boolean(tr.isReferee);
-        const teamSide = bound ? bound.team : (isRef ? null : (tr.autoTeam || tr.suggestedTeam || null));
+        // Suppress duplicate overlapping rings at nearly the exact same ground coordinate
+        if (!isHovered && drawnFootCenters.some(p => Math.hypot(fx - p.x, fy - p.y) < 9)) {
+            return;
+        }
+        drawnFootCenters.push({ x: fx, y: fy });
+
+        const teamSide = bound ? bound.team : (tr.autoTeam || tr.suggestedTeam || null);
         const baseColor = teamSide === 'A'
             ? (trackerState.teamA.color || '#14B8A6')
             : teamSide === 'B'
                 ? (trackerState.teamB.color || '#F59E0B')
-                : (isRef ? '#94A3B8' : '#38BDF8');
+                : '#38BDF8';
         const ringColor = isHovered ? '#FFFFFF' : baseColor;
 
         // (a) Ground Foot-Ring at bottom-center foot contact point
         ctx.beginPath();
         ctx.ellipse(fx, fy, radX, radY, 0, 0, Math.PI * 2);
-        ctx.globalAlpha = bound ? 0.18 : 0.09;
+        ctx.globalAlpha = bound ? 0.18 : 0.08;
         ctx.fillStyle = baseColor;
         ctx.fill();
 
-        ctx.globalAlpha = bound || isHovered ? 0.95 : 0.72;
+        ctx.globalAlpha = bound || isHovered ? 0.95 : 0.62;
         ctx.strokeStyle = ringColor;
-        ctx.lineWidth = isHovered ? 2.2 : (bound ? 1.75 : 1.3);
+        ctx.lineWidth = isHovered ? 2.2 : (bound ? 1.75 : 1.2);
         ctx.setLineDash(bound && bound.manual ? [] : [4, 2.5]);
         ctx.stroke();
         ctx.setLineDash([]);
@@ -2596,7 +3100,6 @@ function renderAIOverlayCanvas() {
             ctx.beginPath();
             ctx.moveTo(startX, startY);
             ctx.lineTo(tipX, tipY);
-            // Minimalist 2-tick arrowhead
             const ah = 4.5;
             ctx.moveTo(tipX - ux * ah - uy * (ah * 0.6), tipY - uy * ah + ux * (ah * 0.6));
             ctx.lineTo(tipX, tipY);
@@ -2607,28 +3110,45 @@ function renderAIOverlayCanvas() {
         }
 
         // (c) Subtle vertical stick stem from foot-ring center toward player torso
-        const stemTopY = fy - stemLen;
-        ctx.globalAlpha = bound || isHovered ? 0.82 : 0.55;
+        const effectiveStem = bound || isHovered ? stemLen : Math.round(stemLen * 0.65);
+        const stemTopY = fy - effectiveStem;
+        ctx.globalAlpha = bound || isHovered ? 0.82 : 0.45;
         ctx.beginPath();
         ctx.moveTo(fx, fy);
         ctx.lineTo(fx, stemTopY);
         ctx.strokeStyle = ringColor;
-        ctx.lineWidth = 1.25;
+        ctx.lineWidth = 1.2;
         ctx.stroke();
 
-        // (d) Compact jersey / track badge at top of stick
+        // (d) Compact jersey badge ONLY for bound players (or hovered track) — zero stray unassigned IDs & zero overlap
+        if (!bound && !isHovered) return;
+
         const label = bound
             ? (bound.manual ? `🔒#${bound.nomor}` : (bound.gkLock ? `🧤#${bound.nomor}` : `#${bound.nomor}`))
-            : (isRef ? 'REF' : tr.trackId);
+            : 'Klik Bind';
         const padX = 5;
         const textW = ctx.measureText(label).width;
         const pillW = Math.max(20, textW + padX * 2);
         const pillH = 14;
-        const pillX = fx - pillW / 2;
-        const pillY = badgeY - pillH / 2;
 
-        ctx.globalAlpha = 0.92;
-        ctx.fillStyle = bound ? baseColor : 'rgba(11, 27, 43, 0.88)';
+        // De-overlap badge position so multiple labels never stack at the same coordinate
+        let adjBadgeY = badgeY;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const hit = drawnBadges.find(b =>
+                Math.abs(fx - b.cx) < (pillW + b.w) * 0.54 &&
+                Math.abs(adjBadgeY - b.cy) < (pillH + 3)
+            );
+            if (!hit) break;
+            adjBadgeY = hit.cy - (pillH + 3);
+        }
+        if (adjBadgeY < 8) return; // skip if pushed off top edge
+        drawnBadges.push({ cx: fx, cy: adjBadgeY, w: pillW, h: pillH });
+
+        const pillX = fx - pillW / 2;
+        const pillY = adjBadgeY - pillH / 2;
+
+        ctx.globalAlpha = 0.93;
+        ctx.fillStyle = bound ? baseColor : 'rgba(11, 27, 43, 0.92)';
         ctx.beginPath();
         if (ctx.roundRect) {
             ctx.roundRect(pillX, pillY, pillW, pillH, 7);
@@ -2643,7 +3163,7 @@ function renderAIOverlayCanvas() {
 
         ctx.globalAlpha = 1;
         ctx.fillStyle = bound ? '#06121C' : '#E2E8F0';
-        ctx.fillText(label, fx, badgeY + 0.5);
+        ctx.fillText(label, fx, adjBadgeY + 0.5);
     });
 
     ctx.restore();
@@ -2699,43 +3219,59 @@ function computeHomography(srcPts, dstPts) {
     return h;
 }
 
+// Perspective-aware fallback mapping from horizontal handball video (u: left goal -> right, v: far -> near sideline)
+// into normalized [0..1] Vertical Full Court coordinates respecting Gawang: ATAS / BAWAH and half/full scope.
+function fallbackProjectToCourtNorm(u, v) {
+    const vNorm = Math.max(0, Math.min(1, (v - 0.20) / 0.72));
+    // Natural sideline camera trapezoid: left goal line slants from u~0.11 (far corner) to u~0.04 (near corner)
+    const uLeft  = 0.11 * (1 - vNorm) + 0.04 * vNorm;
+    const uRight = 0.89 * (1 - vNorm) + 0.96 * vNorm;
+    const uNorm  = Math.max(0, Math.min(1, (u - uLeft) / Math.max(0.20, uRight - uLeft)));
+    const atBottom = isPrimaryGoalAtBottom();
+
+    let normY;
+    if (calibrationScope === 'half_top') {
+        normY = uNorm * 0.5;          // 0.0 (Top Goal) .. 0.5 (Center Line)
+    } else if (calibrationScope === 'half_bottom') {
+        normY = 1.0 - uNorm * 0.5;    // 1.0 (Bottom Goal) .. 0.5 (Center Line)
+    } else {
+        normY = atBottom ? (1.0 - uNorm) : uNorm; // Full Court 0.0 .. 1.0
+    }
+    const normX = atBottom ? vNorm : (1.0 - vNorm);
+    return { normX, normY };
+}
+
 function projectToCourtCoords(u, v) {
     if (!Number.isFinite(u) || !Number.isFinite(v)) return null;
-    let cx, cy;
-    if (homographyMatrix) {
-        const h = homographyMatrix;
+    let normX, normY;
+
+    if (normHomographyMatrix) {
+        const h = normHomographyMatrix;
         const w = h[6] * u + h[7] * v + h[8];
-        if (Math.abs(w) > 1e-6) {
-            cx = (h[0] * u + h[1] * v + h[2]) / w;
-            cy = (h[3] * u + h[4] * v + h[5]) / w;
-        } else {
-            return null;
+        // normHomographyMatrix is normalized so w(floorCentroid) === +1.0 (> 0 across the entire court floor,
+        // even on low-angle gym cameras whose horizon vanishing point is mid-wall inside the video frame!)
+        if (Number.isFinite(w) && w > 0.04) {
+            normX = (h[0] * u + h[1] * v + h[2]) / w;
+            normY = (h[3] * u + h[4] * v + h[5]) / w;
         }
-    } else {
-        // 90°-rotated fallback for horizontal handball video -> vertical full-court map:
-        //   videoX (u: left goal -> right midline/goal) => vertical length courtY
-        //   videoY (v: far sideline -> near sideline)   => horizontal width courtX
-        const uNorm = Math.max(0, Math.min(1, (u - 0.04) / 0.92));
-        const vNorm = Math.max(0, Math.min(1, (v - 0.18) / 0.74));
-        const atBottom = isPrimaryGoalAtBottom();
-
-        let normY;
-        if (calibrationScope === 'half_top') {
-            normY = uNorm * 0.5;          // 0.0 (Top Goal) .. 0.5 (Center Line)
-        } else if (calibrationScope === 'half_bottom') {
-            normY = 1.0 - uNorm * 0.5;    // 1.0 (Bottom Goal) .. 0.5 (Center Line)
-        } else {
-            normY = atBottom ? (1.0 - uNorm) : uNorm; // Full Court 0.0 .. 1.0
-        }
-        const normX = atBottom ? vNorm : (1.0 - vNorm);
-
-        cx = 10 + normX * 280;
-        cy = 10 + normY * 540;
     }
-    if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+    if (!Number.isFinite(normX) || !Number.isFinite(normY)) {
+        const fb = fallbackProjectToCourtNorm(u, v);
+        normX = fb.normX;
+        normY = fb.normY;
+    }
+
+    // Strict valid court bounds [0..1] clamping:
+    // - Never jump behind Top Goal Line (normY < 0) or Bottom Goal Line (normY > 1)
+    // - In half-court modes, keep tracked players on the active half (never jump onto opposite half)
+    const minNormY = calibrationScope === 'half_bottom' ? 0.505 : 0.018;
+    const maxNormY = calibrationScope === 'half_top'    ? 0.495 : 0.982;
+    const clampedX = Math.max(0.025, Math.min(0.975, normX));
+    const clampedY = Math.max(minNormY, Math.min(maxNormY, normY));
+
     return {
-        x: Math.max(18, Math.min(282, cx)),
-        y: Math.max(18, Math.min(542, cy))
+        x: 10 + clampedX * 280,
+        y: 10 + clampedY * 540
     };
 }
 
@@ -2861,15 +3397,29 @@ function classifyJerseyTeamHSV(hsv) {
     return { team: distA <= distB ? 'A' : 'B', isReferee: false, minDist, distA, distB };
 }
 
-// Density-medoid 2-cluster HSV jersey classifier (immune to lone referee / contrasting-GK outliers)
+// Density-medoid 2-cluster HSV jersey classifier:
+// Discovers the two actual dominant jersey colors directly from the video (e.g. White vs Blue, Red vs Yellow, OR Teal vs Amber)
+// so real match videos never fail with "0 pemain" when team kits differ from the UI theme colors, while still excluding lone referees.
 function classifyTracksByJerseyClusters(tracks) {
     tracks.forEach(tr => { tr.autoTeam = undefined; });
-    // Exclude goalkeepers inside 6m crease & clear HSV referee outliers from distorting outfield team medoids
-    const samples = tracks.filter(tr => tr.hsv && !(tr.isContrastingInCrease) && !tr.isReferee);
+    // Include ALL non-GK tracks with HSV so empirical medoids discover actual video jersey colors!
+    const samples = tracks.filter(tr => tr.hsv && !tr.isContrastingInCrease && !trackBindings[tr.trackId]?.gkLock);
+    const anyMatchesConfigured = samples.some(tr => !tr.rawIsReferee);
+
     if (samples.length < 4) {
         tracks.forEach(tr => {
-            if (tr.isReferee) tr.autoTeam = null;
-            else if (tr.suggestedTeam) tr.autoTeam = tr.suggestedTeam;
+            if (tr.isContrastingInCrease || trackBindings[tr.trackId]?.gkLock) {
+                tr.isReferee = false;
+                return;
+            }
+            // If <4 players visible and NONE match default UI Teal/Amber, video uses custom kit colors -> do NOT drop them as referees!
+            if (!anyMatchesConfigured && tr.hsv) {
+                tr.isReferee = false;
+                tr.autoTeam = tr.hsv.s < 0.28 ? 'B' : 'A';
+                return;
+            }
+            tr.isReferee = Boolean(tr.rawIsReferee);
+            tr.autoTeam = tr.isReferee ? null : (tr.suggestedTeam || null);
         });
         return false;
     }
@@ -2879,24 +3429,40 @@ function classifyTracksByJerseyClusters(tracks) {
     for (let i = 0; i < samples.length; i++) {
         let nb = 0;
         for (let j = 0; j < samples.length; j++) {
-            if (hsvJerseyDistance(samples[i].hsv, samples[j].hsv) <= 0.28) nb++;
+            if (hsvJerseyDistance(samples[i].hsv, samples[j].hsv) <= 0.30) nb++;
         }
         if (nb > bestNeighbors0) { bestNeighbors0 = nb; seed0 = i; }
     }
     let seed1 = -1, bestScore1 = -1;
     for (let i = 0; i < samples.length; i++) {
         const sep = hsvJerseyDistance(samples[i].hsv, samples[seed0].hsv);
-        if (sep < 0.22) continue;
+        if (sep < 0.20) continue;
         let nb = 0;
         for (let j = 0; j < samples.length; j++) {
-            if (hsvJerseyDistance(samples[i].hsv, samples[j].hsv) <= 0.28) nb++;
+            if (hsvJerseyDistance(samples[i].hsv, samples[j].hsv) <= 0.30) nb++;
         }
         const sc = nb * sep;
         if (sc > bestScore1) { bestScore1 = sc; seed1 = i; }
     }
     if (seed1 < 0) {
+        // Single uniform cluster visible (e.g. one team on fastbreak): keep matching players active, reject clear outliers
+        const c0 = samples[seed0].hsv;
+        const hsvA = hexToHsv(trackerState.teamA.color);
+        const hsvB = hexToHsv(trackerState.teamB.color);
+        const singleSide = hsvJerseyDistance(c0, hsvA) <= hsvJerseyDistance(c0, hsvB) ? 'A' : 'B';
         tracks.forEach(tr => {
-            tr.autoTeam = tr.isReferee ? null : (tr.suggestedTeam || null);
+            if (tr.isContrastingInCrease || trackBindings[tr.trackId]?.gkLock) {
+                tr.isReferee = false;
+                return;
+            }
+            const d0 = tr.hsv ? hsvJerseyDistance(tr.hsv, c0) : 1;
+            if (d0 <= HSV_REFEREE_THRESHOLD + 0.04) {
+                tr.isReferee = false;
+                tr.autoTeam = tr.suggestedTeam || singleSide;
+            } else {
+                tr.isReferee = Boolean(tr.rawIsReferee);
+                tr.autoTeam = tr.isReferee ? null : (tr.suggestedTeam || singleSide);
+            }
         });
         return false;
     }
@@ -2905,9 +3471,13 @@ function classifyTracksByJerseyClusters(tracks) {
     let labels = new Array(samples.length).fill(0);
 
     for (let iter = 0; iter < 5; iter++) {
-        labels = samples.map(tr =>
-            hsvJerseyDistance(tr.hsv, centers[0]) <= hsvJerseyDistance(tr.hsv, centers[1]) ? 0 : 1
-        );
+        // Exclude distant outliers (e.g. lone referee) when updating cluster centroids
+        labels = samples.map(tr => {
+            const d0 = hsvJerseyDistance(tr.hsv, centers[0]);
+            const d1 = hsvJerseyDistance(tr.hsv, centers[1]);
+            if (Math.min(d0, d1) > HSV_REFEREE_THRESHOLD + 0.06) return -1;
+            return d0 <= d1 ? 0 : 1;
+        });
         [0, 1].forEach(k => {
             const members = samples.filter((_, idx) => labels[idx] === k);
             if (!members.length) return;
@@ -2929,9 +3499,13 @@ function classifyTracksByJerseyClusters(tracks) {
         });
     }
 
-    // Map cluster 0/1 -> Team A / Team B using existing bindings first, else configured HSV jersey colors
+    // Map cluster 0/1 -> Team A / Team B:
+    //   1) Prefer votes from existing bindings
+    //   2) Else configured HSV jersey colors if they clearly distinguish the two clusters
+    //   3) Else spatial goal-depth tie-breaker (cluster closer to active 6m goal wall = defending team)
     let voteStraight = 0, voteSwapped = 0;
     samples.forEach((tr, i) => {
+        if (labels[i] < 0) return;
         const b = trackBindings[tr.trackId];
         if (!b || b.gkLock) return;
         const w = b.manual ? 3 : 1;
@@ -2945,8 +3519,24 @@ function classifyTracksByJerseyClusters(tracks) {
     } else {
         const hsvA = hexToHsv(trackerState.teamA.color);
         const hsvB = hexToHsv(trackerState.teamB.color);
-        straight = (hsvJerseyDistance(centers[0], hsvA) + hsvJerseyDistance(centers[1], hsvB)) <=
-                   (hsvJerseyDistance(centers[0], hsvB) + hsvJerseyDistance(centers[1], hsvA));
+        const costStraight = hsvJerseyDistance(centers[0], hsvA) + hsvJerseyDistance(centers[1], hsvB);
+        const costSwapped  = hsvJerseyDistance(centers[0], hsvB) + hsvJerseyDistance(centers[1], hsvA);
+
+        if (Math.abs(costStraight - costSwapped) >= 0.14) {
+            straight = costStraight <= costSwapped;
+        } else {
+            // Arbitrary video kits (e.g. White vs Blue with default Teal/Amber UI): align closer 6m cluster to defending team!
+            const activeGoalTop = !isPrimaryGoalAtBottom();
+            const defSide = getDefendingTeamForGoal(activeGoalTop);
+            const avgGoalDist = k => {
+                const mem = samples.filter((_, idx) => labels[idx] === k);
+                if (!mem.length) return 200;
+                const tot = mem.reduce((s, m) => s + distanceToGoalMouth(getTrackFootCourtPoint(m, false), activeGoalTop), 0);
+                return tot / mem.length;
+            };
+            const c0IsDefending = avgGoalDist(0) <= avgGoalDist(1);
+            straight = (defSide === 'A') ? c0IsDefending : !c0IsDefending;
+        }
     }
 
     tracks.forEach(tr => {
@@ -2954,18 +3544,25 @@ function classifyTracksByJerseyClusters(tracks) {
             tr.isReferee = false;
             return;
         }
-        if (!tr.hsv || tr.isReferee) {
+        if (!tr.hsv) {
             tr.autoTeam = null;
             return;
         }
         const d0 = hsvJerseyDistance(tr.hsv, centers[0]);
         const d1 = hsvJerseyDistance(tr.hsv, centers[1]);
-        const minD = Math.min(d0, d1);
-        if (minD > HSV_REFEREE_THRESHOLD + 0.04) {
+        const minClusterD = Math.min(d0, d1);
+        // Only classify as UNASSIGNED / REFEREE if torso HSV fails BOTH empirical team clusters AND configured team colors
+        if (minClusterD > HSV_REFEREE_THRESHOLD + 0.04 && tr.rawIsReferee) {
             tr.autoTeam = null;
             tr.isReferee = true;
             return;
         }
+        if (minClusterD > HSV_REFEREE_THRESHOLD + 0.10) {
+            tr.autoTeam = null;
+            tr.isReferee = true;
+            return;
+        }
+        tr.isReferee = false;
         const k = d0 <= d1 ? 0 : 1;
         tr.autoTeam = straight ? (k === 0 ? 'A' : 'B') : (k === 0 ? 'B' : 'A');
     });
@@ -3208,13 +3805,23 @@ function autoAssignTracksToRoster() {
     if (cappedCandidates.length > 0) {
         const boundKeys = new Set(Object.values(trackBindings).map(b => playerKey(b.team, b.nomor)));
         const freeTokens = [];
+        const isHalfCourt = calibrationScope === 'half_top' || calibrationScope === 'half_bottom';
+        const visibleGoalDefSide = getDefendingTeamForGoal(calibrationScope !== 'half_bottom');
+
         ['A', 'B'].forEach(side => {
-            if (countBoundForTeam(side) >= MAX_COURT_PLAYERS_PER_TEAM) return;
+            const boundNow = countBoundForTeam(side);
+            if (boundNow >= MAX_COURT_PLAYERS_PER_TEAM) return;
+            const sideCandCount = cappedCandidates.filter(tr => (clustered ? tr.autoTeam : tr.suggestedTeam) === side).length;
+            // In half-court view, keep the attacking team's off-camera #1 GK anchored in their own goal unless 7 attackers (7v6 empty net) appear
+            const protectOffCameraGk = isHalfCourt && side !== visibleGoalDefSide && (boundNow + sideCandCount) <= 6;
+            const gkTok = protectOffCameraGk ? findOnCourtGoalkeeperToken(side) : null;
+
             const team = side === 'A' ? trackerState.teamA : trackerState.teamB;
             team.players
                 .filter(p => team.playerState[p.nomor] === 'court')
                 .slice(0, MAX_COURT_PLAYERS_PER_TEAM)
                 .forEach(p => {
+                    if (gkTok && p.nomor === gkTok.nomor) return;
                     const key = playerKey(side, p.nomor);
                     if (boundKeys.has(key) || isPlayerManuallyLocked(key)) return;
                     const pos = trackerState.tokenPositions[key];
@@ -3607,6 +4214,7 @@ async function toggleAutoTrack() {
     } else {
         if (!liveCourtEnabled) stopTrackingLoop();
         releaseAllAutoBindings();
+        activeTracks = [];
         tokenTargets = {};
         hoveredTrackId = null;
         updateAIStatus('AI: Nonaktif', '');
@@ -3617,10 +4225,10 @@ async function toggleAutoTrack() {
     renderAIOverlayCanvas();
 }
 
-// Target 15–20 FPS AI detection cadence (50ms–66ms interval) on 320px WebGL canvas
+// Target 15–20 FPS AI detection cadence (50ms–66ms interval) on crisp 448px (416–480px) WebGL canvas
 const DETECTION_MIN_MS = 50;      // 20.0 FPS ceiling
 const DETECTION_TARGET_MS = 56;   // ~17.9 FPS target center (15–20 FPS range)
-const DETECTION_CANVAS_W = 320;   // Downscaled 320px width for sustained 15–20 FPS
+const DETECTION_CANVAS_W = 448;   // Clear 448px (416–480px) offscreen width so far-court players are reliably detected
 
 function startTrackingLoop() {
     if (!detectionTimer) {
@@ -3691,6 +4299,21 @@ function stopTrackingLoop() {
     }
 }
 
+function expandPolygonFromCentroid(poly, margin = 0.045) {
+    if (!Array.isArray(poly) || poly.length < 3) return poly;
+    const cu = poly.reduce((s, p) => s + p.u, 0) / poly.length;
+    const cv = poly.reduce((s, p) => s + p.v, 0) / poly.length;
+    return poly.map(p => {
+        const du = p.u - cu;
+        const dv = p.v - cv;
+        const len = Math.hypot(du, dv) || 1;
+        return {
+            u: Math.max(-0.02, Math.min(1.02, p.u + (du / len) * margin)),
+            v: Math.max(-0.02, Math.min(1.02, p.v + (dv / len) * margin))
+        };
+    });
+}
+
 function isPointInPolygon(u, v, poly) {
     if (!Array.isArray(poly) || poly.length < 3) return true;
     let inside = false;
@@ -3741,16 +4364,18 @@ async function runDetectionFrame(forceRun = false) {
             }
         }
         if (!yoloSession && cocoModel) {
-            const predictions = await cocoModel.detect(offscreenCanvas, 20, 0.35);
+            const predictions = await cocoModel.detect(offscreenCanvas, 26, COCO_CONF_THRESHOLD);
             persons = Array.isArray(predictions)
-                ? predictions.filter(p => p && p.class === 'person' && Array.isArray(p.bbox))
+                ? predictions.filter(p => p && p.class === 'person' && Array.isArray(p.bbox) && (p.score ?? 1) >= COCO_CONF_THRESHOLD)
                 : [];
             activeAIEngine = 'COCO-SSD';
         }
 
         const activeCourtPoly = getActiveCourtPolygon();
         const hasCourtROI = activeCourtPoly.length === 4;
+        const expandedCourtPoly = hasCourtROI ? expandPolygonFromCentroid(activeCourtPoly, 0.045) : null;
         const detections = [];
+        const fallbackInteriorCandidates = [];
 
         persons.forEach(p => {
             const [bx, by, bw, bh] = p.bbox;
@@ -3762,22 +4387,17 @@ async function runDetectionFrame(forceRun = false) {
                 h: bh / targetH
             };
 
-            // Filter out abnormally large near-camera foreground occluders & tiny noise
+            // Filter out abnormally large near-camera foreground occluders while keeping smaller far-court players (h >= 0.022)
             const area = bbox.w * bbox.h;
-            if (bbox.h > 0.60 || area > 0.24 || bbox.h < 0.035 || bbox.w < 0.012) {
+            if (bbox.h > 0.72 || area > 0.28 || bbox.h < 0.022 || bbox.w < 0.008) {
                 return;
             }
 
-            // Court ROI check using bottom-center foot point (manual or Live-AI polygon)
             const footU = bbox.x + bbox.w / 2;
             const footV = bbox.y + bbox.h;
-            if (hasCourtROI && !isPointInPolygon(footU, footV, activeCourtPoly)) {
-                return;
-            }
-
             const { rgb, hsv } = sampleUpperTorsoColorAndHSV(offscreenCtx, bx, by, bw, bh, targetW, targetH);
             const cls = classifyJerseyTeamHSV(hsv);
-            detections.push({
+            const detObj = {
                 bbox,
                 footU,
                 footV,
@@ -3788,8 +4408,19 @@ async function runDetectionFrame(forceRun = false) {
                 hsv,
                 suggestedTeam: cls.team,
                 isReferee: cls.isReferee
-            });
+            };
+
+            if (!hasCourtROI || isPointInPolygon(footU, footV, expandedCourtPoly)) {
+                detections.push(detObj);
+            } else if (footU >= 0.02 && footU <= 0.98 && footV >= 0.14 && footV <= 0.96) {
+                fallbackInteriorCandidates.push(detObj);
+            }
         });
+
+        // Safety fallback: if a stale saved calibration polygon excluded 100% of players in frame, accept interior court detections
+        if (detections.length === 0 && fallbackInteriorCandidates.length >= 2) {
+            fallbackInteriorCandidates.forEach(d => detections.push(d));
+        }
 
         const now = performance.now();
         const rawIntervalSec = lastDetectionTimestamp > 0 ? (now - lastDetectionTimestamp) / 1000 : 0.056;
@@ -4271,8 +4902,54 @@ function updateTracksWithKalmanAndHungarian(detections, dtSec = 0.056, nowMs = p
         renderRosters();
     }
 
+    // Deduplicate overlapping tracks on the same player so duplicate rings/badges never stack
+    deduplicateOverlappingTracks();
+
     // Automatic track -> roster assignment (GK lock + 7v7 cap + HSV clustering + phase badge)
     autoAssignTracksToRoster();
+}
+
+function deduplicateOverlappingTracks() {
+    if (activeTracks.length < 2) return;
+    const toDrop = new Set();
+    for (let i = 0; i < activeTracks.length; i++) {
+        if (toDrop.has(i)) continue;
+        const a = activeTracks[i];
+        // Never merge an established track that is coasting through a cross occlusion!
+        if (a.missedFrames > 0) continue;
+        const fa = getTrackFootUV(a, false);
+        for (let j = i + 1; j < activeTracks.length; j++) {
+            if (toDrop.has(j)) continue;
+            const b = activeTracks[j];
+            if (b.missedFrames > 0) continue;
+            // Only deduplicate when at least one track is a newly spawned duplicate ghost and velocities are not opposing
+            if ((a.hits || 0) > 3 && (b.hits || 0) > 3) continue;
+            const velDiff = Math.hypot((a.vFootU || 0) - (b.vFootU || 0), (a.vFootV || 0) - (b.vFootV || 0));
+            if (velDiff > 0.18) continue;
+
+            const fb = getTrackFootUV(b, false);
+            const footDist = Math.hypot(fa.u - fb.u, fa.v - fb.v);
+            const iou = computeIoU(a.bbox, b.bbox);
+            if (footDist < 0.018 && iou > 0.62) {
+                const bindA = trackBindings[a.trackId];
+                const bindB = trackBindings[b.trackId];
+                const prioA = (bindA ? (bindA.manual ? 10 : 5) : 0) + (a.hits || 0);
+                const prioB = (bindB ? (bindB.manual ? 10 : 5) : 0) + (b.hits || 0);
+                const dropIdx = prioA >= prioB ? j : i;
+                const dropTr = activeTracks[dropIdx];
+                if (trackBindings[dropTr.trackId] && !trackBindings[dropTr.trackId].manual) {
+                    const ob = trackBindings[dropTr.trackId];
+                    delete tokenTargets[playerKey(ob.team, ob.nomor)];
+                    delete trackBindings[dropTr.trackId];
+                }
+                toDrop.add(dropIdx);
+                if (dropIdx === i) break;
+            }
+        }
+    }
+    if (toDrop.size > 0) {
+        activeTracks = activeTracks.filter((_, idx) => !toDrop.has(idx));
+    }
 }
 
 // Keep backwards-compatible alias

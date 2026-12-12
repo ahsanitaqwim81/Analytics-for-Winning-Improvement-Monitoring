@@ -1281,6 +1281,14 @@ button {
 #video-player-wrap.ai-track-hover .tt-video-overlay {
     cursor: pointer;
 }
+#video-player-wrap.court-corner-hover,
+#video-player-wrap.court-corner-hover .tt-ai-canvas {
+    cursor: grab !important;
+}
+#video-player-wrap.court-corner-dragging,
+#video-player-wrap.court-corner-dragging .tt-ai-canvas {
+    cursor: grabbing !important;
+}
 
 .tt-calibration-banner {
     position: absolute;

@@ -107,8 +107,8 @@
                 <!-- AI Foot-Ring + Stick Pointer & 4-Point Homography Canvas Layer -->
                 <canvas id="ai-overlay-canvas" class="tt-ai-canvas"></canvas>
                 <div id="ai-tracks-layer" class="tt-ai-tracks-layer" aria-hidden="true"></div>
-                <!-- Optional Visual Marker Overlay on Video -->
-                <div class="tt-video-overlay" id="video-marker-overlay" onclick="handleVideoOverlayClick(event)"></div>
+                <!-- Optional Visual Marker Overlay on Video (OFF by default so clicks never drop stray numbers) -->
+                <div class="tt-video-overlay hidden-markers" id="video-marker-overlay" onclick="handleVideoOverlayClick(event)"></div>
                 <div class="tt-calibration-banner" id="calibration-banner" style="display:none;">
                     <select id="calibration-scope-select" class="tt-calib-select" onchange="setCalibrationScope(this.value)" title="Area lapangan yang terlihat di video">
                         <option value="half_top">Setengah Lapangan (Gawang Atas)</option>
@@ -120,8 +120,8 @@
                     <button type="button" class="tt-btn-xxs" onclick="toggleCalibrationMode()">Selesai</button>
                 </div>
                 <div class="tt-video-overlay-toolbar">
-                    <button type="button" class="tt-overlay-toggle" id="btn-toggle-video-markers" onclick="toggleVideoMarkers()" title="Tampilkan/Sembunyikan Marker Visual di Video">
-                        📍 Marker Visual: <span id="video-marker-status">ON</span>
+                    <button type="button" class="tt-overlay-toggle" id="btn-toggle-video-markers" onclick="toggleVideoMarkers()" title="Tampilkan/Sembunyikan Marker Visual Manual di Video">
+                        📍 Marker Visual: <span id="video-marker-status">OFF</span>
                     </button>
                     <button type="button" class="tt-overlay-toggle" onclick="clearVideoMarkers()" title="Hapus marker visual sementara">🗑️ Bersihkan Marker</button>
                 </div>
