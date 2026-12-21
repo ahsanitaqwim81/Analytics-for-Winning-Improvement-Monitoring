@@ -113,6 +113,58 @@ const INNER_GOAL_ZONES = [
     'Bawah Kiri', 'Bawah Tengah', 'Bawah Kanan'
 ];
 
+function sanitizeEventPayload(value) {
+    if (value === undefined || value === null) return null;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value === 'string' || typeof value === 'boolean') return value;
+    if (typeof value === 'function' || typeof value === 'symbol') return null;
+    if (Array.isArray(value)) return value.map(item => sanitizeEventPayload(item));
+    if (typeof value === 'object') {
+        const clean = {};
+        for (const [k, v] of Object.entries(value)) {
+            if (k.startsWith('_') || typeof v === 'function' || typeof v === 'symbol') continue;
+            clean[k] = sanitizeEventPayload(v);
+        }
+        return clean;
+    }
+    return null;
+}
+
+// Always resolve the exact active Match Code displayed in the top green badge (never null/undefined)
+function getActiveMatchId() {
+    const cleanCode = (raw) => {
+        if (!raw) return '';
+        const stripped = String(raw).replace(/\(OFFLINE\)/gi, '').trim().toUpperCase();
+        const m = stripped.match(/AWIM-[A-Z0-9]+/i);
+        if (m) return m[0].toUpperCase();
+        if (/^[A-Z0-9-]{4,}$/.test(stripped) && stripped !== 'LOCAL' && stripped !== 'SYNC...') return stripped;
+        return '';
+    };
+
+    const badgeText = document.getElementById('nav-match-code-label')?.innerText || '';
+    const urlCode = new URLSearchParams(window.location.search).get('match') || '';
+    const candidate =
+        cleanCode(activeMatchCode) ||
+        cleanCode(matchData?.matchCode) ||
+        cleanCode(badgeText) ||
+        cleanCode(urlCode);
+
+    if (candidate) {
+        activeMatchCode = candidate;
+        if (matchData) matchData.matchCode = candidate;
+        return candidate;
+    }
+
+    // Last-resort fallback: generate a code and bind it immediately so writes never drop
+    const generated = window.AWIMFirebase
+        ? window.AWIMFirebase.generateMatchCode()
+        : ('AWIM-' + Math.floor(1000 + Math.random() * 9000));
+    activeMatchCode = generated;
+    if (matchData) matchData.matchCode = generated;
+    updateSyncStatusUI(isFirestoreLive, generated);
+    return generated;
+}
+
 async function getFirebase() {
     if (window.AWIMFirebase) return window.AWIMFirebase;
     if (window.awimFirebaseReady) {
@@ -415,7 +467,7 @@ async function attachRealtimeMatchSync(matchCode) {
             await fb.createMatchDocument(activeMatchCode, matchData);
         }
     } catch (err) {
-        console.warn('Firestore initial check offline:', err);
+        console.error('[AWIM-SYNC] Initial match doc check/create FAILED:', err);
     }
 
     let gotMatchOnce = false;
@@ -449,7 +501,16 @@ async function attachRealtimeMatchSync(matchCode) {
             const isFromCacheOnly = Boolean(meta?.fromCache) && !navigator.onLine;
             if (gotMatchOnce) updateSyncStatusUI(!isFromCacheOnly, activeMatchCode);
 
-            recomputeStateFromEvents(eventsList);
+            // Preserve any in-flight optimistic local events that haven't landed in snapshot yet
+            const syncedIds = new Set(eventsList.map(e => e.eventId).filter(Boolean));
+            const syncedClientTs = new Set(eventsList.map(e => e.clientTs).filter(Boolean));
+            const pendingLocal = chronoEvents.filter(e =>
+                e._pendingWrite &&
+                (!e.eventId || !syncedIds.has(e.eventId)) &&
+                !syncedClientTs.has(e.clientTs)
+            );
+
+            recomputeStateFromEvents([...eventsList, ...pendingLocal]);
             saveState();
             renderAll();
             renderLog();
@@ -1435,21 +1496,47 @@ function confirmSubstitution() {
 }
 
 // ============================================================
-// EVENT LOG (APPEND-ONLY FIRESTORE WRITER + OPTIMISTIC RECOMPUTE)
+// EVENT LOG (DIRECT FIRESTORE addDoc TO matches/{matchId}/events)
 // ============================================================
 function addEvent(event) {
-    const enriched = {
-        ...event,
-        clientTs: event.clientTs || Date.now(),
-        matchTime: event.matchTime || event.time || getFormattedTime(),
-        time: event.time || event.matchTime || getFormattedTime(),
-        half: event.half || event.period || matchData.currentPeriod,
-        period: event.period || event.half || matchData.currentPeriod,
-        deviceId: window.AWIMFirebase ? window.AWIMFirebase.getDeviceId() : 'LOCAL'
-    };
+    const activeMatchId = getActiveMatchId();
+    const deviceId = window.AWIMFirebase ? window.AWIMFirebase.getDeviceId() : 'LOCAL';
+    const timeNow = event.matchTime || event.time || getFormattedTime();
+    const halfNum = Number(event.half || event.period || matchData?.currentPeriod) || 1;
+    const clientTs = Number(event.clientTs) || Date.now();
 
-    // Optimistic local append & deterministic recomputation for instant 0ms UI update
-    chronoEvents.push(enriched);
+    // Recursively sanitize payload so NO field is ever `undefined` (Firestore rejects undefined!)
+    const cleanBase = sanitizeEventPayload({
+        type:             event.type || 'ACTION',
+        team:             event.team ?? null,
+        teamName:         event.teamName ?? null,
+        playerId:         event.playerId ?? (event.player ? String(event.player.nomor) : null),
+        playerName:       event.playerName ?? (event.player ? event.player.nama : null),
+        playerNumber:     event.playerNumber ?? (event.player ? String(event.player.nomor) : null),
+        player:           event.player ? { nomor: String(event.player.nomor), nama: String(event.player.nama || '') } : null,
+        subtype:          event.subtype ?? null,
+        attackType:       event.attackType ?? null,
+        zone:             event.zone ?? null,
+        courtZone:        event.courtZone ?? null,
+        subOut:           event.subOut ? { nomor: String(event.subOut.nomor), nama: String(event.subOut.nama || ''), posisi: event.subOut.posisi || null } : null,
+        subIn:            event.subIn  ? { nomor: String(event.subIn.nomor),  nama: String(event.subIn.nama || ''),  posisi: event.subIn.posisi || null } : null,
+        opponentGKNumber: event.opponentGKNumber ?? null,
+        scoreA:           event.scoreA ?? null,
+        scoreB:           event.scoreB ?? null,
+        prevDeltaA:       event.prevDeltaA ?? null,
+        prevDeltaB:       event.prevDeltaB ?? null,
+        matchTime:        timeNow,
+        time:             timeNow,
+        half:             halfNum,
+        period:           halfNum,
+        clientTs,
+        deviceId
+    });
+
+    const localRecord = { ...cleanBase, _pendingWrite: true };
+
+    // 1. Optimistic local append & deterministic recomputation for instant UI response
+    chronoEvents.push(localRecord);
     recomputeStateFromEvents(chronoEvents);
     saveState();
     renderAll();
@@ -1457,23 +1544,59 @@ function addEvent(event) {
     updateStats();
     updateTimeoutDisplay();
 
-    // Append to Firestore `matches/{matchId}/events` (anti-conflict!)
-    (async () => {
+    // 2. Immediately write to Firestore subcollection `matches/{activeMatchId}/events` via addDoc
+    const writePromise = (async () => {
         try {
             const fb = await getFirebase();
-            if (fb && activeMatchCode) {
-                const docId = await fb.appendMatchEvent(activeMatchCode, enriched);
-                if (docId) enriched.eventId = docId;
+            if (!fb || !fb.db || !fb.addDoc || !fb.collection) {
+                throw new Error('Firebase Firestore belum siap (pastikan membuka via HTTP/HTTPS server, bukan file://)');
             }
+            if (!activeMatchId) {
+                throw new Error('activeMatchId kosong/tidak ditemukan');
+            }
+
+            const cleanPayload = {
+                ...cleanBase,
+                deviceId: fb.getDeviceId(),
+                createdAt: fb.serverTimestamp()
+            };
+
+            const docRef = await fb.addDoc(
+                fb.collection(fb.db, 'matches', activeMatchId, 'events'),
+                cleanPayload
+            );
+            localRecord.eventId = docRef.id;
+            localRecord._pendingWrite = false;
+            console.log('[AWIM-SYNC] Event saved:', docRef.id, activeMatchId);
+
+            // Touch parent match doc updatedAt (non-blocking)
+            fb.setDoc(
+                fb.doc(fb.db, 'matches', activeMatchId),
+                {
+                    matchCode: activeMatchId,
+                    summaryScoreA: matchData.scoreA,
+                    summaryScoreB: matchData.scoreB,
+                    updatedAt: fb.serverTimestamp()
+                },
+                { merge: true }
+            ).catch(() => {});
+
+            return docRef.id;
         } catch (err) {
-            console.warn('Firestore appendEvent offline (diantrekan lokal):', err);
+            localRecord._pendingWrite = false;
+            console.error('[AWIM-SYNC] Event write FAILED:', err);
+            showToast('⚠️ Gagal simpan ke Firestore: ' + (err?.code || err?.message || 'Cek Console'), 'error');
+            return null;
         }
     })();
+
+    localRecord._writePromise = writePromise;
+    return writePromise;
 }
 
 const EVENT_ICONS = {
     GOAL:'⚽', MISS:'✕', SAVE:'🧤', FOUL:'⚠',
-    TIMEOUT:'⏸', SUB:'⇄',
+    TIMEOUT:'⏸', SUB:'⇄', EDIT_SCORE:'✎',
     PERIOD_START:'▶', PERIOD_END:'⏹', MATCH_END:'🏁'
 };
 
@@ -1516,6 +1639,9 @@ function renderLog() {
             const label = ev.type === 'MATCH_END' ? 'PERTANDINGAN SELESAI' :
                           ev.type === 'PERIOD_END' ? 'AKHIR BABAK' : 'MULAI BABAK';
             li.innerHTML = `<span class="log-action">${icon} ${label} ${ev.period||''}</span>`;
+        } else if (ev.type === 'EDIT_SCORE') {
+            li.innerHTML = `<span class="log-action">${icon} EDIT SKOR</span> <span class="log-team">${ev.scoreA ?? 0} – ${ev.scoreB ?? 0}</span>
+                <br><span class="log-time">Babak ${ev.period} · ${ev.time}</span>`;
         } else if (ev.type === 'SUB') {
             li.innerHTML = `<span class="log-action">${icon} SUB</span> <span class="log-team">${ev.teamName}</span>
                 <br><span class="log-time">B${ev.period} · ${ev.time} · #${ev.subOut?.nomor} → #${ev.subIn?.nomor}</span>`;
@@ -1581,12 +1707,25 @@ function openUndoModal() {
 function closeUndoModal() {
     document.getElementById('modal-undo').classList.remove('show');
 }
-async function undoEvent(idx) {
+async function undoEvent(idx = 0) {
     const ev = matchData.events[idx];
     if (!ev) return;
 
+    const activeMatchId = getActiveMatchId();
+
+    // If user clicked UNDO immediately before in-flight addDoc resolved, wait briefly for its doc ID
+    if (!ev.eventId && ev._writePromise) {
+        try { await ev._writePromise; } catch (e) {}
+    }
+
+    // If undoing an EDIT_SCORE event, restore previous score deltas as well
+    if (ev.type === 'EDIT_SCORE' && ev.prevDeltaA != null && ev.prevDeltaB != null) {
+        matchData.scoreDeltaA = Number(ev.prevDeltaA) || 0;
+        matchData.scoreDeltaB = Number(ev.prevDeltaB) || 0;
+    }
+
     // Remove locally immediately & recompute cleanly from remaining append-only events
-    const targetId = ev.eventId;
+    const targetId = ev.eventId || null;
     const targetTs = ev.clientTs;
     const nextAsc = chronoEvents.filter(item => {
         if (targetId && item.eventId) return item.eventId !== targetId;
@@ -1600,20 +1739,35 @@ async function undoEvent(idx) {
     updateTimeoutDisplay();
     closeUndoModal();
 
-    // Delete specific event document in Firestore so ALL devices undo in sync!
-    if (targetId && activeMatchCode) {
+    // Delete specific event document in Firestore `matches/{activeMatchId}/events/{targetId}` via deleteDoc!
+    if (targetId && activeMatchId) {
         try {
             const fb = await getFirebase();
-            if (fb) await fb.deleteMatchEvent(activeMatchCode, targetId);
+            if (fb && fb.db && fb.deleteDoc && fb.doc) {
+                await fb.deleteDoc(fb.doc(fb.db, 'matches', activeMatchId, 'events', targetId));
+                console.log('[AWIM-SYNC] Event deleted (UNDO):', targetId, activeMatchId);
+                fb.setDoc(
+                    fb.doc(fb.db, 'matches', activeMatchId),
+                    {
+                        scoreDeltaA: Number(matchData.scoreDeltaA) || 0,
+                        scoreDeltaB: Number(matchData.scoreDeltaB) || 0,
+                        summaryScoreA: matchData.scoreA,
+                        summaryScoreB: matchData.scoreB,
+                        updatedAt: fb.serverTimestamp()
+                    },
+                    { merge: true }
+                ).catch(() => {});
+            }
         } catch (err) {
-            console.warn('Firestore deleteMatchEvent gagal (offline):', err);
+            console.error('[AWIM-SYNC] Event delete FAILED:', err);
+            showToast('⚠️ Gagal hapus event di Firestore: ' + (err?.code || err?.message || 'Cek Console'), 'error');
         }
     }
     showToast('Aksi berhasil dibatalkan.', 'success');
 }
 
 // ============================================================
-// EDIT SKOR MANUAL (DELTA-BASED SO APPENDED GOALS NEVER CLOBBER IT)
+// EDIT SKOR MANUAL (DELTA-BASED + APPENDED EDIT_SCORE EVENT)
 // ============================================================
 function openScoreEdit() {
     document.getElementById('edit-score-label-A').innerText = matchData.teamA.name;
@@ -1631,23 +1785,43 @@ function applyScoreEdit() {
     const eventGoalsA = chronoEvents.filter(e => e.type === 'GOAL' && e.team === 'A').length;
     const eventGoalsB = chronoEvents.filter(e => e.type === 'GOAL' && e.team === 'B').length;
 
+    const prevDeltaA = Number(matchData.scoreDeltaA) || 0;
+    const prevDeltaB = Number(matchData.scoreDeltaB) || 0;
     matchData.scoreDeltaA = desiredA - eventGoalsA;
     matchData.scoreDeltaB = desiredB - eventGoalsB;
-    recomputeStateFromEvents(chronoEvents);
-    saveState();
-    renderAll();
     closeScoreEdit();
+
+    const activeMatchId = getActiveMatchId();
+    // Append EDIT_SCORE event to ACTION LOG & Firestore subcollection `matches/{matchId}/events`
+    addEvent({
+        type: 'EDIT_SCORE',
+        team: null,
+        teamName: `${matchData.teamA.name} vs ${matchData.teamB.name}`,
+        subtype: `Skor ${desiredA} - ${desiredB}`,
+        scoreA: desiredA,
+        scoreB: desiredB,
+        prevDeltaA,
+        prevDeltaB,
+        matchTime: getFormattedTime(),
+        time: getFormattedTime(),
+        half: matchData.currentPeriod,
+        period: matchData.currentPeriod
+    });
 
     (async () => {
         try {
             const fb = await getFirebase();
-            if (fb && activeMatchCode) {
-                await fb.updateMatchFields(activeMatchCode, {
+            if (fb && activeMatchId) {
+                await fb.updateMatchFields(activeMatchId, {
                     scoreDeltaA: matchData.scoreDeltaA,
-                    scoreDeltaB: matchData.scoreDeltaB
+                    scoreDeltaB: matchData.scoreDeltaB,
+                    summaryScoreA: desiredA,
+                    summaryScoreB: desiredB
                 });
             }
-        } catch (err) { console.warn('Firestore scoreDelta sync offline:', err); }
+        } catch (err) {
+            console.error('[AWIM-SYNC] Score delta update FAILED:', err);
+        }
     })();
     showToast('Skor diperbarui.', 'success');
 }

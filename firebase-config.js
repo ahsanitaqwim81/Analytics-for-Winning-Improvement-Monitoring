@@ -95,6 +95,31 @@ export function rosterDocId(name) {
         .slice(0, 60) || 'TEAM';
 }
 
+export function sanitizeForFirestore(value) {
+    if (value === undefined) return null;
+    if (value === null) return null;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value === 'string' || typeof value === 'boolean') return value;
+    if (typeof value === 'function' || typeof value === 'symbol') return null;
+    if (value instanceof Date) return value.toISOString();
+    if (Array.isArray(value)) {
+        return value.map(item => sanitizeForFirestore(item));
+    }
+    if (typeof value === 'object') {
+        // Preserve Firestore FieldValue sentinels (e.g. serverTimestamp()) intact
+        if (typeof value._methodName === 'string' || value.constructor?.name === 'FieldValue') {
+            return value;
+        }
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+            if (typeof v === 'function' || typeof v === 'symbol') continue;
+            out[k] = sanitizeForFirestore(v);
+        }
+        return out;
+    }
+    return null;
+}
+
 function timestampToIso(ts) {
     if (!ts) return null;
     if (typeof ts === 'string') return ts;
@@ -232,18 +257,24 @@ export async function createMatchDocument(matchCode, matchData) {
         updatedAt: serverTimestamp()
     };
 
-    await setDoc(doc(db, 'matches', code), docPayload, { merge: true });
+    const cleanDoc = {
+        ...sanitizeForFirestore(docPayload),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+    };
+    await setDoc(doc(db, 'matches', code), cleanDoc, { merge: true });
+    console.log('[AWIM-SYNC] Match document ready:', code);
     return code;
 }
 
 export async function updateMatchFields(matchCode, fields) {
     const code = normalizeMatchCode(matchCode);
     if (!code) return;
-    await setDoc(
-        doc(db, 'matches', code),
-        { ...fields, updatedAt: serverTimestamp() },
-        { merge: true }
-    );
+    const cleanFields = {
+        ...sanitizeForFirestore(fields || {}),
+        updatedAt: serverTimestamp()
+    };
+    await setDoc(doc(db, 'matches', code), cleanFields, { merge: true });
 }
 
 export async function getMatchWithEvents(matchCode) {
@@ -252,12 +283,15 @@ export async function getMatchWithEvents(matchCode) {
     const matchSnap = await getDoc(doc(db, 'matches', code));
     if (!matchSnap.exists()) return null;
 
-    const eventsSnap = await getDocs(
-        query(collection(db, 'matches', code, 'events'), orderBy('clientTs', 'asc'))
-    );
+    const eventsSnap = await getDocs(collection(db, 'matches', code, 'events'));
     const events = [];
     eventsSnap.forEach(evDoc => {
         events.push({ eventId: evDoc.id, ...evDoc.data() });
+    });
+    events.sort((a, b) => {
+        const ta = Number(a.clientTs) || (a.createdAt?.toMillis ? a.createdAt.toMillis() : 0);
+        const tb = Number(b.clientTs) || (b.createdAt?.toMillis ? b.createdAt.toMillis() : 0);
+        return ta - tb;
     });
 
     return {
@@ -269,23 +303,29 @@ export async function getMatchWithEvents(matchCode) {
 
 export async function appendMatchEvent(matchCode, eventData) {
     const code = normalizeMatchCode(matchCode);
-    if (!code) return null;
-    const payload = {
-        ...eventData,
+    if (!code) {
+        throw new Error('activeMatchId is empty/invalid');
+    }
+    const cleanPayload = {
+        ...sanitizeForFirestore(eventData || {}),
         deviceId: getDeviceId(),
-        clientTs: eventData.clientTs || Date.now(),
+        clientTs: Number(eventData?.clientTs) || Date.now(),
         createdAt: serverTimestamp()
     };
-    const ref = await addDoc(collection(db, 'matches', code, 'events'), payload);
-    // Touch match updatedAt lightly (non-blocking) so recent match history orders accurately
+    const docRef = await addDoc(collection(db, 'matches', code, 'events'), cleanPayload);
+    console.log('[AWIM-SYNC] Event saved:', docRef.id, code);
+    // Touch parent match updatedAt non-blockingly so history stays sorted
     setDoc(doc(db, 'matches', code), { updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
-    return ref.id;
+    return docRef;
 }
 
 export async function deleteMatchEvent(matchCode, eventId) {
     const code = normalizeMatchCode(matchCode);
-    if (!code || !eventId) return;
+    if (!code || !eventId) {
+        throw new Error(`Invalid deleteMatchEvent args: match=${code}, eventId=${eventId}`);
+    }
     await deleteDoc(doc(db, 'matches', code, 'events', eventId));
+    console.log('[AWIM-SYNC] Event deleted (UNDO):', eventId, code);
     setDoc(doc(db, 'matches', code), { updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
 }
 
@@ -304,23 +344,32 @@ export function subscribeToMatch(matchCode, { onMatchDoc, onEvents, onError }) {
                 onMatchDoc({ id: snap.id, ...snap.data() }, snap.metadata);
             }
         },
-        (err) => { if (onError) onError(err); }
+        (err) => {
+            console.error('[AWIM-SYNC] Match doc snapshot error:', err);
+            if (onError) onError(err);
+        }
     );
 
-    const eventsQuery = query(
-        collection(db, 'matches', code, 'events'),
-        orderBy('clientTs', 'asc')
-    );
+    // Subscribe directly to collection(db, 'matches', code, 'events') so NO event doc is ever excluded by index/field mismatch
+    const eventsCol = collection(db, 'matches', code, 'events');
     const unsubEvents = onSnapshot(
-        eventsQuery,
+        eventsCol,
         (snap) => {
             const list = [];
             snap.forEach(docSnap => {
                 list.push({ eventId: docSnap.id, ...docSnap.data() });
             });
+            list.sort((a, b) => {
+                const ta = Number(a.clientTs) || (a.createdAt?.toMillis ? a.createdAt.toMillis() : 0);
+                const tb = Number(b.clientTs) || (b.createdAt?.toMillis ? b.createdAt.toMillis() : 0);
+                return ta - tb;
+            });
             if (onEvents) onEvents(list, snap.metadata);
         },
-        (err) => { if (onError) onError(err); }
+        (err) => {
+            console.error('[AWIM-SYNC] Events snapshot error:', err);
+            if (onError) onError(err);
+        }
     );
 
     return () => {
@@ -363,6 +412,17 @@ export const AWIMFirebase = {
     app,
     db,
     firebaseConfig,
+    // Direct Firestore v10 Modular SDK primitives for direct subcollection access
+    collection,
+    doc,
+    addDoc,
+    deleteDoc,
+    setDoc,
+    getDoc,
+    getDocs,
+    onSnapshot,
+    serverTimestamp,
+    sanitizeForFirestore,
     getDeviceId,
     generateMatchCode,
     normalizeMatchCode,
