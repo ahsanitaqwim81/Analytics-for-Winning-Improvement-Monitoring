@@ -2,14 +2,14 @@
 <html lang="id">
 
 <head>
-    <!-- Supabase SDK -->
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <!-- Firebase Firestore SDK v10 (Web Modular) -->
     <script>
-        // Inisialisasi Supabase ClientPA
-        const SUPABASE_URL = 'https://nbedeeqmyesfvrcvwglt.supabase.co';
-        const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5iZWRlZXFteWVzZnZyY3Z3Z2x0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU5NDE3MjYsImV4cCI6MjEwMTUxNzcyNn0.zhGoWMaAptwDqm0GJNQUjGKQLL1JKtruvFY39CmcNoo';
-        const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+        window.awimFirebaseReady = new Promise(resolve => {
+            window.__resolveAwimFirebaseReady = resolve;
+            setTimeout(() => resolve(window.AWIMFirebase || null), 6000);
+        });
     </script>
+    <script type="module" src="firebase-config.js"></script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AWIM - Handball Stats</title>
@@ -1824,6 +1824,7 @@
             <div class="logo-sub">Handball Live Statistics</div>
             <div class="menu-group">
                 <button class="menu-btn primary" onclick="goToSetup()">&#9654; New Match</button>
+                <button class="menu-btn" onclick="openJoinMatchModal()">&#128279; Gabung Match (Kode)</button>
                 <button class="menu-btn" onclick="loadLastMatch()">&#128190; Continue Last Match</button>
                 <button class="menu-btn" onclick="showMatchHistory()">&#128202; Riwayat Pertandingan</button>
                 <button class="menu-btn" onclick="manageTeams()">&#128101; Manage Saved Teams</button>
@@ -1865,6 +1866,9 @@
                     </button>
                     <button class="tab-btn locked" id="tab-btn-3">
                         <span class="step-num">4</span> Review &amp; Start
+                    </button>
+                    <button class="tab-btn" style="margin-top:14px;border-top:1px solid rgba(255,255,255,.12);padding-top:14px" onclick="openJoinMatchModal()">
+                        <span class="step-num">&#128279;</span> Gabung Match
                     </button>
                 </div>
             </div>
@@ -2160,6 +2164,26 @@
         </div>
     </div>
 
+    <!-- MODAL: GABUNG MATCH (KODE MULTI-DEVICE) -->
+    <div class="modal-overlay" id="modal-join-match">
+        <div class="modal-box" style="width:440px">
+            <h3>&#128279; Gabung Live Match</h3>
+            <p style="font-size:13px;color:#555;margin:-6px 0 14px;line-height:1.45">
+                Masukkan <strong>Kode Match</strong> dari perangkat utama (misal <code>AWIM-4821</code> atau cukup <code>4821</code>) untuk sinkronisasi real-time di laptop &amp; iPad.
+            </p>
+            <div class="form-group">
+                <label>Kode Match</label>
+                <input type="text" id="join-match-code-input" placeholder="AWIM-4821" maxlength="24"
+                    style="text-transform:uppercase;font-weight:700;letter-spacing:1.2px;font-size:16px">
+            </div>
+            <div id="join-match-status" style="font-size:12px;color:#e74c3c;min-height:18px;margin-top:4px"></div>
+            <div class="modal-actions">
+                <button class="btn-cancel" onclick="closeJoinMatchModal()">Batal</button>
+                <button class="btn-save" id="btn-join-match-submit" onclick="submitJoinMatch()">&#9654; Gabung Match</button>
+            </div>
+        </div>
+    </div>
+
     <!-- MODAL: MANAGE TEAMS (Homepage) -->
     <div class="modal-overlay" id="modal-manage-teams">
         <div class="modal-box" style="width:500px">
@@ -2250,6 +2274,15 @@
         const ALL_POSITIONS = ['GK', 'CB', 'LB', 'RB', 'LW', 'RW', 'PV'];
 
         let savedTeamsCache = {};
+        let rostersUnsub = null;
+
+        async function getFirebase() {
+            if (window.AWIMFirebase) return window.AWIMFirebase;
+            if (window.awimFirebaseReady) {
+                try { return await window.awimFirebaseReady; } catch { return null; }
+            }
+            return null;
+        }
 
         function getLocalSavedTeams() {
             try {
@@ -2260,37 +2293,21 @@
         }
 
         async function loadSavedTeamsCache() {
-            // 1. Coba ambil seluruh data tim dari Supabase
+            // 1. Ambil seluruh data roster dari Firestore collection `rosters`
             try {
-                if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-                    const { data, error } = await supabaseClient
-                        .from('teams')
-                        .select('*');
-                    if (!error && Array.isArray(data)) {
-                        const formatted = {};
-                        data.forEach(item => {
-                            if (item && item.name) {
-                                const key = item.name.trim().toUpperCase();
-                                let playersArr = item.players;
-                                if (typeof playersArr === 'string') {
-                                    try { playersArr = JSON.parse(playersArr); } catch(e) { playersArr = []; }
-                                }
-                                formatted[key] = {
-                                    name: item.name,
-                                    coach: item.coach || '',
-                                    color: item.color || '#3498db',
-                                    players: Array.isArray(playersArr) ? playersArr : []
-                                };
-                            }
-                        });
-                        savedTeamsCache = formatted;
+                const fb = await getFirebase();
+                if (fb) {
+                    const formatted = await fb.loadRosters();
+                    if (formatted && typeof formatted === 'object') {
+                        const local = getLocalSavedTeams();
+                        const merged = { ...local, ...formatted };
+                        savedTeamsCache = merged;
+                        try { localStorage.setItem('savedTeams', JSON.stringify(merged)); } catch (e) {}
                         return savedTeamsCache;
-                    } else if (error) {
-                        console.warn('Gagal memuat tim dari Supabase:', error.message);
                     }
                 }
             } catch (err) {
-                console.warn('Eror Supabase saat loadSavedTeamsCache:', err);
+                console.warn('Firestore offline/error saat loadSavedTeamsCache:', err);
             }
 
             // 2. Fallback ke localStorage
@@ -2298,11 +2315,95 @@
             return savedTeamsCache;
         }
 
+        async function initRealtimeRosters() {
+            try {
+                const fb = await getFirebase();
+                if (!fb || rostersUnsub) return;
+                rostersUnsub = fb.subscribeRosters((formatted) => {
+                    if (!formatted) return;
+                    const merged = { ...getLocalSavedTeams(), ...formatted };
+                    savedTeamsCache = merged;
+                    try { localStorage.setItem('savedTeams', JSON.stringify(merged)); } catch (e) {}
+                }, (err) => {
+                    console.warn('Firestore roster listener offline:', err);
+                });
+            } catch (err) {
+                console.warn('Gagal inisialisasi realtime roster:', err);
+            }
+        }
+
         async function ensureSavedTeamsLoaded() {
             if (Object.keys(savedTeamsCache).length === 0) {
                 await loadSavedTeamsCache();
             }
             return savedTeamsCache;
+        }
+
+        // ============================================================
+        // JOIN LIVE MATCH (MULTI-DEVICE CODE)
+        // ============================================================
+        function openJoinMatchModal() {
+            const modal = document.getElementById('modal-join-match');
+            const inp = document.getElementById('join-match-code-input');
+            const st = document.getElementById('join-match-status');
+            if (st) st.innerText = '';
+            if (inp) {
+                inp.value = '';
+                setTimeout(() => inp.focus(), 60);
+            }
+            if (modal) modal.classList.add('show');
+        }
+
+        function closeJoinMatchModal() {
+            document.getElementById('modal-join-match')?.classList.remove('show');
+        }
+
+        async function submitJoinMatch() {
+            const inp = document.getElementById('join-match-code-input');
+            const st = document.getElementById('join-match-status');
+            const btn = document.getElementById('btn-join-match-submit');
+            let raw = (inp?.value || '').trim();
+            if (!raw) {
+                if (st) st.innerText = 'Masukkan kode match terlebih dahulu.';
+                return;
+            }
+            // Extract ?match=XXXX if user pasted full URL
+            if (raw.includes('match=')) {
+                try {
+                    const u = new URL(raw);
+                    raw = u.searchParams.get('match') || raw;
+                } catch {
+                    const m = raw.match(/match=([A-Za-z0-9-]+)/i);
+                    if (m) raw = m[1];
+                }
+            }
+            const fb = await getFirebase();
+            const code = fb
+                ? fb.normalizeMatchCode(raw)
+                : ( /^\d{4,6}$/.test(raw) ? 'AWIM-' + raw : raw.toUpperCase().replace(/[^A-Z0-9-]/g, '') );
+
+            if (!code) {
+                if (st) st.innerText = 'Format kode match tidak valid.';
+                return;
+            }
+            if (btn) { btn.disabled = true; btn.innerText = 'Mencari Match...'; }
+            if (st) { st.style.color = '#1a6b8c'; st.innerText = `Menghubungkan ke ${code}...`; }
+
+            try {
+                if (fb) {
+                    const found = await fb.getMatchWithEvents(code);
+                    if (!found) {
+                        if (st) { st.style.color = '#e74c3c'; st.innerText = `Match "${code}" tidak ditemukan di Firestore.`; }
+                        if (btn) { btn.disabled = false; btn.innerText = '▶ Gabung Match'; }
+                        return;
+                    }
+                }
+                window.location.href = `statistik.html?match=${encodeURIComponent(code)}`;
+            } catch (err) {
+                console.warn('Error saat mengecek kode match:', err);
+                // Tetap arahkan ke statistik.html?match= agar Firestore offline cache bisa mengambil jika ada
+                window.location.href = `statistik.html?match=${encodeURIComponent(code)}`;
+            }
         }
 
         // ============================================================
@@ -2319,8 +2420,17 @@
             updateValUI('B');
         }
         function loadLastMatch() {
-            if (localStorage.getItem('matchData')) {
-                if (confirm('Lanjutkan pertandingan terakhir?')) window.location.href = 'statistik.html';
+            const raw = localStorage.getItem('matchData');
+            if (raw) {
+                if (confirm('Lanjutkan pertandingan terakhir?')) {
+                    try {
+                        const md = JSON.parse(raw);
+                        const suffix = md.matchCode ? `?match=${encodeURIComponent(md.matchCode)}` : '';
+                        window.location.href = 'statistik.html' + suffix;
+                    } catch {
+                        window.location.href = 'statistik.html';
+                    }
+                }
             } else {
                 alert('Tidak ada data pertandingan tersimpan.');
             }
@@ -2538,27 +2648,21 @@
             if (!nameVal) { showToast('Isi nama tim dulu!', 'error'); return; }
             if (players.length < 1) { showToast('Tambahkan pemain atau impor CSV dulu!', 'error'); return; }
 
-            let savedToSupabase = false;
-            let savedToApi = false;
+            let savedToFirebase = false;
             let savedToLocal = false;
 
-            // 1. Simpan ke Supabase (jika supabaseClient terdefinisi)
+            // 1. Simpan ke Firestore collection `rosters`
             try {
-                if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-                    const { data, error } = await supabaseClient
-                        .from('teams')
-                        .insert([{ name: nameVal, coach: coach, color: color, players: players }]);
-                    if (error) {
-                        console.error('Gagal menyimpan ke Supabase:', error.message);
-                    } else {
-                        savedToSupabase = true;
-                    }
+                const fb = await getFirebase();
+                if (fb) {
+                    await fb.saveRoster({ name: nameVal, coach: coach, color: color, players: players });
+                    savedToFirebase = true;
                 }
             } catch (err) {
-                console.error('Eror Supabase:', err);
+                console.error('Eror Firestore saat saveTeam:', err);
             }
 
-            // 2. Simpan ke localStorage (selalu sebagai fallback / cache lokal)
+            // 2. Simpan ke localStorage (cache lokal / offline fallback)
             try {
                 const saved = getLocalSavedTeams();
                 saved[nameVal.toUpperCase()] = { name: nameVal, coach: coach, color: color, players: players };
@@ -2569,9 +2673,9 @@
             }
 
             // Beri feedback ke user
-            if (savedToSupabase || savedToLocal) {
+            if (savedToFirebase || savedToLocal) {
                 const details = [];
-                if (savedToSupabase) details.push('Supabase');
+                if (savedToFirebase) details.push('Firestore');
                 if (savedToLocal) details.push('Lokal');
                 showToast('💾 Tim ' + nameVal + ' berhasil disimpan (' + details.join(', ') + ')!');
                 await loadSavedTeamsCache();
@@ -2642,24 +2746,17 @@
 
             if (!confirm('Hapus tim "' + nameToDelete + '" dari penyimpanan?')) return;
 
-            // 1. Hapus dari Supabase
+            // 1. Hapus dari Firestore collection `rosters`
             try {
-                if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-                    const { error } = await supabaseClient
-                        .from('teams')
-                        .delete()
-                        .eq('name', nameToDelete);
-                    if (error) {
-                        console.warn('Gagal hapus dari Supabase:', error.message);
-                    }
+                const fb = await getFirebase();
+                if (fb) {
+                    await fb.deleteRoster(t?.docId || nameToDelete);
                 }
             } catch (err) {
-                console.warn('Eror Supabase saat deleteTeamSaved:', err);
+                console.warn('Eror Firestore saat deleteTeamSaved:', err);
             }
 
-
-
-            // 3. Hapus dari localStorage
+            // 2. Hapus dari localStorage
             try {
                 const local = getLocalSavedTeams();
                 delete local[key];
@@ -2846,18 +2943,30 @@
             dataPemainB.forEach(p => { stateB[p.nomor] = startersB.has(p.nomor) ? 'court' : 'bench'; });
             finalizeMatch(stateA, stateB);
         }
-        function finalizeMatch(stateA, stateB) {
+        async function finalizeMatch(stateA, stateB) {
             const dur = parseInt(document.getElementById('match-duration').value) || 30;
+            const fb = await getFirebase();
+            const matchCode = fb ? fb.generateMatchCode() : ('AWIM-' + Math.floor(1000 + Math.random() * 9000));
+
             const matchData = {
+                matchCode,
                 teamA: {
                     name: document.getElementById('teamA-name').value || 'HOME',
                     coach: document.getElementById('teamA-coach').value || 'COACH',
-                    color: jerseyColorA, players: dataPemainA, playerState: stateA, stats: {}
+                    color: jerseyColorA,
+                    players: dataPemainA,
+                    initialPlayerState: { ...stateA },
+                    playerState: { ...stateA },
+                    stats: {}
                 },
                 teamB: {
                     name: document.getElementById('teamB-name').value || 'AWAY',
                     coach: document.getElementById('teamB-coach').value || 'COACH',
-                    color: jerseyColorB, players: dataPemainB, playerState: stateB, stats: {}
+                    color: jerseyColorB,
+                    players: dataPemainB,
+                    initialPlayerState: { ...stateB },
+                    playerState: { ...stateB },
+                    stats: {}
                 },
                 info: {
                     venue: document.getElementById('match-venue').value || '-',
@@ -2867,13 +2976,26 @@
                     duration: dur, periods: totalPeriods
                 },
                 scoreA: 0, scoreB: 0,
+                scoreDeltaA: 0, scoreDeltaB: 0,
                 currentPeriod: 1,
                 timeLeft: dur * 60,
+                timer: { running: false, startedAt: null, elapsedSec: 0, half: 1 },
                 timeoutsA: 3, timeoutsB: 3,
+                sideSwapped: false,
+                status: 'live',
                 events: []
             };
             localStorage.setItem('matchData', JSON.stringify(matchData));
-            window.location.href = 'statistik.html';
+
+            // Buat dokumen match di Firestore (non-blocking fallback bila offline)
+            if (fb) {
+                try {
+                    await fb.createMatchDocument(matchCode, matchData);
+                } catch (err) {
+                    console.warn('Firestore offline saat membuat match, lanjut dengan cache lokal:', err);
+                }
+            }
+            window.location.href = `statistik.html?match=${encodeURIComponent(matchCode)}`;
         }
 
         // ============================================================
@@ -2984,41 +3106,127 @@
         function hideMatchHistory() {
             document.getElementById('match-history-section').classList.remove('show');
         }
+        function hydrateHistoryMatchFromDoc(mDoc, events) {
+            const rosterA = mDoc.rosters?.teamA || {};
+            const rosterB = mDoc.rosters?.teamB || {};
+            const playersA = rosterA.players || mDoc.teamA?.players || [];
+            const playersB = rosterB.players || mDoc.teamB?.players || [];
+            const statsA = {};
+            const statsB = {};
+            let scoreA = Number(mDoc.scoreDeltaA) || 0;
+            let scoreB = Number(mDoc.scoreDeltaB) || 0;
+
+            const ensureSt = (map, num) => {
+                if (!map[num]) map[num] = { goals: 0, misses: 0, saves: 0, fouls: 0, yellowCards: 0, twoMins: 0, redCard: false, blueCard: false };
+                return map[num];
+            };
+
+            const sortedEv = [...(events || [])].sort((a, b) => (a.clientTs || 0) - (b.clientTs || 0));
+            const stateA = { ...(rosterA.initialPlayerState || rosterA.playerState || {}) };
+            const stateB = { ...(rosterB.initialPlayerState || rosterB.playerState || {}) };
+            const INNER_ZONES = ['Atas Kiri','Atas Tengah','Atas Kanan','Tengah Kiri','Tengah','Tengah Kanan','Bawah Kiri','Bawah Tengah','Bawah Kanan'];
+
+            sortedEv.forEach(ev => {
+                const isA = ev.team === 'A';
+                if (ev.type === 'GOAL') {
+                    if (isA) scoreA++; else scoreB++;
+                }
+                if (ev.type === 'SUB' && ev.subOut && ev.subIn) {
+                    const stMap = isA ? stateA : stateB;
+                    stMap[ev.subOut.nomor] = 'bench';
+                    stMap[ev.subIn.nomor] = 'court';
+                }
+                const pNum = ev.player?.nomor ?? ev.playerNumber ?? ev.playerId;
+                if (pNum) {
+                    const st = ensureSt(isA ? statsA : statsB, String(pNum));
+                    if (ev.type === 'GOAL') st.goals++;
+                    if (ev.type === 'MISS') {
+                        st.misses++;
+                        if (ev.subtype === 'Penalti') st.missPenalti = (st.missPenalti || 0) + 1;
+                        if (ev.zone && INNER_ZONES.includes(ev.zone)) {
+                            const oppPlayers = isA ? playersB : playersA;
+                            const oppState = isA ? stateB : stateA;
+                            const gkNum = ev.opponentGKNumber || oppPlayers.find(p => p.posisi === 'GK' && oppState[p.nomor] === 'court')?.nomor;
+                            if (gkNum) ensureSt(isA ? statsB : statsA, String(gkNum)).saves++;
+                        }
+                    }
+                    if (ev.type === 'SAVE') st.saves++;
+                    if (ev.type === 'FOUL') {
+                        st.fouls++;
+                        if (ev.subtype === 'Kartu Kuning') st.yellowCards++;
+                        else if (ev.subtype === '2 Menit') st.twoMins++;
+                        else if (ev.subtype === 'Kartu Merah') st.redCard = true;
+                        else if (ev.subtype === 'Kartu Biru') st.blueCard = true;
+                    }
+                }
+            });
+
+            if (sortedEv.length === 0 && (mDoc.summaryScoreA || mDoc.summaryScoreB)) {
+                scoreA = Number(mDoc.summaryScoreA) || 0;
+                scoreB = Number(mDoc.summaryScoreB) || 0;
+            }
+
+            return {
+                id: mDoc.id || mDoc.matchCode,
+                matchCode: mDoc.matchCode || mDoc.id,
+                status: mDoc.status || 'finished',
+                isFinished: mDoc.status === 'finished',
+                finishedAt: mDoc.finishedAt || mDoc.updatedAtIso || mDoc.createdAtIso,
+                info: mDoc.info || { duration: 30, periods: 2 },
+                scoreA: Math.max(0, scoreA),
+                scoreB: Math.max(0, scoreB),
+                scoreDeltaA: Number(mDoc.scoreDeltaA) || 0,
+                scoreDeltaB: Number(mDoc.scoreDeltaB) || 0,
+                currentPeriod: mDoc.timer?.half || 1,
+                timeLeft: 0,
+                teamA: {
+                    name: mDoc.teamA?.name || 'HOME',
+                    coach: mDoc.teamA?.coach || 'COACH',
+                    color: mDoc.teamA?.color || '#e74c3c',
+                    players: playersA,
+                    playerState: stateA,
+                    stats: statsA
+                },
+                teamB: {
+                    name: mDoc.teamB?.name || 'AWAY',
+                    coach: mDoc.teamB?.coach || 'COACH',
+                    color: mDoc.teamB?.color || '#1abc9c',
+                    players: playersB,
+                    playerState: stateB,
+                    stats: statsB
+                },
+                events: sortedEv.reverse()
+            };
+        }
+
         async function loadMatchHistory() {
             const container = document.getElementById('match-history-cards');
             if (!container) return;
             let history = [];
 
-            // 1. Ambil riwayat terbaru dari Supabase
+            // 1. Ambil riwayat terbaru dari Firestore collection `matches`
             try {
-                if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-                    const { data, error } = await supabaseClient
-                        .from('match_history')
-                        .select('*')
-                        .order('created_at', { ascending: false })
-                        .limit(10);
-
-                    if (!error && Array.isArray(data) && data.length > 0) {
-                        history = data.map(item => {
-                            let parsed = {};
-                            if (item.match_data) {
-                                try {
-                                    parsed = typeof item.match_data === 'string' ? JSON.parse(item.match_data) : item.match_data;
-                                } catch(e) { parsed = {}; }
+                const fb = await getFirebase();
+                if (fb) {
+                    const docs = await fb.listRecentMatches(12);
+                    if (Array.isArray(docs) && docs.length > 0) {
+                        const hydrated = await Promise.all(docs.map(async (d) => {
+                            try {
+                                const full = await fb.getMatchWithEvents(d.matchCode || d.id);
+                                return hydrateHistoryMatchFromDoc(d, full ? full.events : []);
+                            } catch {
+                                return hydrateHistoryMatchFromDoc(d, []);
                             }
-                            parsed.id = item.id;
-                            parsed.finishedAt = item.finished_at || item.created_at || parsed.finishedAt;
-                            return parsed;
-                        });
-                        // Sinkronkan ke cache lokal
+                        }));
+                        history = hydrated;
                         localStorage.setItem('matchHistory', JSON.stringify(history));
                     }
                 }
             } catch (err) {
-                console.warn('Gagal memuat riwayat dari Supabase, fallback ke localStorage:', err);
+                console.warn('Gagal memuat riwayat dari Firestore, fallback ke localStorage:', err);
             }
 
-            // 2. Fallback ke localStorage jika data Supabase kosong / offline
+            // 2. Fallback ke localStorage jika data Firestore kosong / offline
             if (history.length === 0) {
                 try {
                     history = JSON.parse(localStorage.getItem('matchHistory') || '[]');
@@ -3026,7 +3234,7 @@
             }
 
             if (history.length === 0) {
-                container.innerHTML = '<div class="mh-empty">&#128202; Belum ada riwayat pertandingan selesai.<br><small style="opacity:.5">Riwayat akan muncul setelah pertandingan diakhiri dari halaman statistik.</small></div>';
+                container.innerHTML = '<div class="mh-empty">&#128202; Belum ada riwayat pertandingan.<br><small style="opacity:.5">Riwayat akan muncul saat pertandingan dimulai atau diselesaikan.</small></div>';
                 return;
             }
             container.innerHTML = '';
@@ -3055,19 +3263,26 @@
                 const colorB = m.teamB?.color || '#1abc9c';
                 const sA = m.scoreA || 0;
                 const sB = m.scoreB || 0;
+                const isLive = m.status === 'live' && !m.isFinished;
                 let winnerBadge = '';
-                if (sA > sB) winnerBadge = `<span class="hc-winner-badge win">🏆 ${nameA}</span>`;
+                if (isLive) winnerBadge = `<span class="hc-winner-badge" style="background:rgba(20,184,166,.2);color:#2dd4bf;border:1px solid rgba(20,184,166,.5)">● LIVE</span>`;
+                else if (sA > sB) winnerBadge = `<span class="hc-winner-badge win">🏆 ${nameA}</span>`;
                 else if (sB > sA) winnerBadge = `<span class="hc-winner-badge win">🏆 ${nameB}</span>`;
                 else winnerBadge = `<span class="hc-winner-badge seri">🤝 Seri</span>`;
 
                 const comp  = m.info?.competition || '';
                 const venue = m.info?.venue        || '';
                 const date  = m.info?.date         || '';
+                const codeChip = m.matchCode ? `<span class="hc-chip" style="color:#2dd4bf;border-color:rgba(20,184,166,.4)">🔗 ${m.matchCode}</span>` : '';
                 const finishedAt = m.finishedAt ? new Date(m.finishedAt).toLocaleString('id-ID') : '-';
 
                 const scorerHTML = topScorer
                     ? `&#127947; <strong>${topScorer.goals} gol</strong> — ${topScorer.name} <em>(${topScorer.team})</em>`
                     : '<em style="opacity:.4">—</em>';
+
+                const rejoinBtn = m.matchCode
+                    ? `<button class="btn-view-report" style="background:rgba(20,184,166,.18);color:#2dd4bf;border:1px solid rgba(20,184,166,.45)" onclick="window.location.href='statistik.html?match=${encodeURIComponent(m.matchCode)}'">&#128279; ${isLive ? 'Gabung Live' : 'Buka Match'}</button>`
+                    : '';
 
                 const card = document.createElement('div');
                 card.className = 'history-card';
@@ -3083,6 +3298,7 @@
                         ${winnerBadge}
                     </div>
                     <div class="hc-meta">
+                        ${codeChip}
                         ${comp  ? `<span class="hc-chip">🏟 ${comp}</span>`  : ''}
                         ${venue ? `<span class="hc-chip">📍 ${venue}</span>` : ''}
                         ${date  ? `<span class="hc-chip">📅 ${date}</span>`  : ''}
@@ -3104,6 +3320,7 @@
                     </div>
                     <div class="hc-actions">
                         <button class="btn-del-history" onclick="deleteHistoryEntry(${idx})" title="Hapus dari riwayat">&#128465; Hapus</button>
+                        ${rejoinBtn}
                         <button class="btn-view-report" onclick="viewHistoryReport(${idx})">&#128202; Lihat Report Final</button>
                     </div>`;
                 container.appendChild(card);
@@ -3114,7 +3331,8 @@
                 const history = JSON.parse(localStorage.getItem('matchHistory') || '[]');
                 if (!history[idx]) { showToast('Data pertandingan tidak ditemukan.', 'error'); return; }
                 localStorage.setItem('matchData', JSON.stringify(history[idx]));
-                window.open('report.html', '_blank');
+                const suffix = history[idx].matchCode ? `?match=${encodeURIComponent(history[idx].matchCode)}` : '';
+                window.open('report.html' + suffix, '_blank');
             } catch(e) {
                 showToast('Gagal membuka laporan: ' + e.message, 'error');
             }
@@ -3125,12 +3343,14 @@
                 const history = JSON.parse(localStorage.getItem('matchHistory') || '[]');
                 const itemToDelete = history[idx];
 
-                // Hapus dari Supabase jika ada id
-                if (itemToDelete && itemToDelete.id && typeof supabaseClient !== 'undefined' && supabaseClient) {
+                // Hapus dari Firestore jika ada matchCode / id
+                const docCode = itemToDelete?.matchCode || itemToDelete?.id;
+                if (docCode) {
                     try {
-                        await supabaseClient.from('match_history').delete().eq('id', itemToDelete.id);
+                        const fb = await getFirebase();
+                        if (fb) await fb.deleteMatchDocument(docCode);
                     } catch(err) {
-                        console.warn('Gagal menghapus dari Supabase:', err);
+                        console.warn('Gagal menghapus match dari Firestore:', err);
                     }
                 }
 
@@ -3155,12 +3375,25 @@
             if (e.key === 'Enter' && document.getElementById('modal-add-player').classList.contains('show')) {
                 savePlayer();
             }
+            if (e.key === 'Enter' && document.getElementById('modal-join-match').classList.contains('show')) {
+                submitJoinMatch();
+            }
         });
+
+        // Auto-redirect if opened with ?match=AWIM-XXXX
+        (function checkUrlJoinParam() {
+            const p = new URLSearchParams(window.location.search);
+            const mCode = p.get('match');
+            if (mCode) {
+                window.location.href = `statistik.html?match=${encodeURIComponent(mCode.trim().toUpperCase())}`;
+            }
+        })();
 
         // Init
         updateValUI('A');
         updateValUI('B');
         loadSavedTeamsCache();
+        initRealtimeRosters();
         loadMatchHistory();
     </script>
 </body>

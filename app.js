@@ -81,11 +81,17 @@ const COURT_ZONE_NAMES = {
 };
 
 // ============================================================
-// STATE UTAMA
+// STATE UTAMA & REAL-TIME FIRESTORE SYNC STATE
 // ============================================================
 let matchData     = null;
 let timerInterval = null;
 let isRunning     = false;
+
+let activeMatchCode  = null;
+let firestoreUnsub   = null;
+let isFirestoreLive  = false;
+let chronoEvents     = []; // Chronological append-only events (ascending clientTs)
+let lastWarnedSec    = null;
 
 let selectedPlayerA = null;
 let selectedPlayerB = null;
@@ -101,33 +107,426 @@ let timeoutsA = 3;
 let timeoutsB = 3;
 let activeFilter = 'all';
 
+const INNER_GOAL_ZONES = [
+    'Atas Kiri', 'Atas Tengah', 'Atas Kanan',
+    'Tengah Kiri', 'Tengah', 'Tengah Kanan',
+    'Bawah Kiri', 'Bawah Tengah', 'Bawah Kanan'
+];
+
+async function getFirebase() {
+    if (window.AWIMFirebase) return window.AWIMFirebase;
+    if (window.awimFirebaseReady) {
+        try { return await window.awimFirebaseReady; } catch { return null; }
+    }
+    return null;
+}
+
+function updateSyncStatusUI(online, labelText) {
+    isFirestoreLive = Boolean(online);
+    const dot = document.getElementById('sync-status-dot');
+    const lbl = document.getElementById('nav-match-code-label');
+    const modalCode = document.getElementById('modal-active-match-code');
+    const modalState = document.getElementById('modal-sync-state-text');
+
+    if (dot) dot.classList.toggle('offline', !online);
+    if (lbl) lbl.innerText = labelText || activeMatchCode || 'LOCAL';
+    if (modalCode) modalCode.innerText = activeMatchCode || 'LOCAL';
+    if (modalState) {
+        modalState.style.color = online ? '#0f766e' : '#d97706';
+        modalState.innerText = online
+            ? '● Terhubung ke Firebase Firestore (Real-Time Multi-Device)'
+            : '● Mode Offline / Cache Lokal (otomatis sinkron saat Wi-Fi aktif)';
+    }
+}
+
+function getTotalDurationSec() {
+    return (Number(matchData?.info?.duration) || 30) * 60;
+}
+
+function computeLiveTimeLeft(timerObj) {
+    const totalSec = getTotalDurationSec();
+    if (!timerObj) return matchData?.timeLeft ?? totalSec;
+    let elapsed = Number(timerObj.elapsedSec) || 0;
+    if (timerObj.running && Number.isFinite(Number(timerObj.startedAt))) {
+        elapsed += Math.max(0, Math.floor((Date.now() - Number(timerObj.startedAt)) / 1000));
+    }
+    return Math.max(0, totalSec - elapsed);
+}
+
+function ensureInitialPlayerStates() {
+    ['teamA', 'teamB'].forEach(tk => {
+        const t = matchData[tk];
+        if (!t) return;
+        if (!t.playerState) {
+            t.playerState = {};
+            (t.players || []).forEach((p, i) => {
+                t.playerState[p.nomor] = i < 7 ? 'court' : 'bench';
+            });
+        }
+        if (!t.initialPlayerState || Object.keys(t.initialPlayerState).length === 0) {
+            t.initialPlayerState = { ...t.playerState };
+        }
+        if (!t.stats) t.stats = {};
+    });
+}
+
+// ============================================================
+// ANTI-CONFLICT EVENT-SOURCED RECOMPUTATION
+// Computes scores, player stats, on-court playerState, and timeouts
+// deterministically from the append-only events subcollection!
+// ============================================================
+function recomputeStateFromEvents(eventsAsc) {
+    if (!matchData) return;
+    ensureInitialPlayerStates();
+
+    const ordered = [...(eventsAsc || [])].sort((a, b) => (a.clientTs || 0) - (b.clientTs || 0));
+    chronoEvents = ordered;
+
+    const statsA = {};
+    const statsB = {};
+    const stateA = { ...matchData.teamA.initialPlayerState };
+    const stateB = { ...matchData.teamB.initialPlayerState };
+
+    const ensureSt = (map, num) => {
+        const k = String(num);
+        if (!map[k]) {
+            map[k] = { goals: 0, misses: 0, saves: 0, fouls: 0, yellowCards: 0, twoMins: 0, redCard: false, blueCard: false };
+        }
+        return map[k];
+    };
+
+    let goalA = 0;
+    let goalB = 0;
+    let toUsedA = 0;
+    let toUsedB = 0;
+    const curPeriod = Number(matchData.currentPeriod) || 1;
+
+    ordered.forEach(ev => {
+        const teamChar = ev.team === 'A' ? 'A' : (ev.team === 'B' ? 'B' : null);
+        const isA = teamChar === 'A';
+
+        if (ev.type === 'GOAL') {
+            if (isA) goalA++;
+            else if (teamChar === 'B') goalB++;
+        }
+
+        if (ev.type === 'TIMEOUT' && (Number(ev.period || ev.half) || 1) === curPeriod) {
+            if (isA) toUsedA++;
+            else if (teamChar === 'B') toUsedB++;
+        }
+
+        if (ev.type === 'SUB' && ev.subOut && ev.subIn && teamChar) {
+            const stMap = isA ? stateA : stateB;
+            stMap[String(ev.subOut.nomor)] = 'bench';
+            stMap[String(ev.subIn.nomor)]  = 'court';
+        }
+
+        const pNum = ev.player?.nomor ?? ev.playerNumber ?? ev.playerId;
+        if (pNum && teamChar) {
+            const st = ensureSt(isA ? statsA : statsB, pNum);
+            if (ev.type === 'GOAL') st.goals++;
+            if (ev.type === 'MISS') {
+                st.misses++;
+                if (ev.subtype === 'Penalti') st.missPenalti = (st.missPenalti || 0) + 1;
+                if (ev.zone && INNER_GOAL_ZONES.includes(ev.zone)) {
+                    const oppPlayers = isA ? (matchData.teamB.players || []) : (matchData.teamA.players || []);
+                    const oppState   = isA ? stateB : stateA;
+                    const gkNum = ev.opponentGKNumber || oppPlayers.find(p => p.posisi === 'GK' && oppState[p.nomor] === 'court')?.nomor;
+                    if (gkNum) {
+                        ensureSt(isA ? statsB : statsA, gkNum).saves++;
+                    }
+                }
+            }
+            if (ev.type === 'SAVE') st.saves++;
+            if (ev.type === 'FOUL') {
+                st.fouls++;
+                if (ev.subtype === 'Kartu Kuning') st.yellowCards++;
+                else if (ev.subtype === '2 Menit') st.twoMins++;
+                else if (ev.subtype === 'Kartu Merah') st.redCard = true;
+                else if (ev.subtype === 'Kartu Biru') st.blueCard = true;
+            }
+        }
+    });
+
+    matchData.teamA.stats = statsA;
+    matchData.teamB.stats = statsB;
+    matchData.teamA.playerState = stateA;
+    matchData.teamB.playerState = stateB;
+    matchData.scoreA = Math.max(0, goalA + (Number(matchData.scoreDeltaA) || 0));
+    matchData.scoreB = Math.max(0, goalB + (Number(matchData.scoreDeltaB) || 0));
+    timeoutsA = Math.max(0, 3 - toUsedA);
+    timeoutsB = Math.max(0, 3 - toUsedB);
+    matchData.timeoutsA = timeoutsA;
+    matchData.timeoutsB = timeoutsB;
+
+    // UI & report.html expect newest-first events array
+    matchData.events = [...ordered].reverse();
+}
+
+function hydrateMatchDataFromFirestoreDoc(mDoc) {
+    const durMin = Number(mDoc.info?.duration) || 30;
+    const rosterA = mDoc.rosters?.teamA || {};
+    const rosterB = mDoc.rosters?.teamB || {};
+    const timer = mDoc.timer || { running: false, startedAt: null, elapsedSec: 0, half: 1 };
+
+    const prevEvents = matchData?.events || [];
+    matchData = {
+        matchCode: mDoc.matchCode || mDoc.id || activeMatchCode,
+        teamA: {
+            name: mDoc.teamA?.name || 'HOME',
+            coach: mDoc.teamA?.coach || 'COACH',
+            color: mDoc.teamA?.color || '#e74c3c',
+            players: rosterA.players || [],
+            initialPlayerState: rosterA.initialPlayerState || rosterA.playerState || {},
+            playerState: rosterA.playerState || rosterA.initialPlayerState || {},
+            stats: {}
+        },
+        teamB: {
+            name: mDoc.teamB?.name || 'AWAY',
+            coach: mDoc.teamB?.coach || 'COACH',
+            color: mDoc.teamB?.color || '#1abc9c',
+            players: rosterB.players || [],
+            initialPlayerState: rosterB.initialPlayerState || rosterB.playerState || {},
+            playerState: rosterB.playerState || rosterB.initialPlayerState || {},
+            stats: {}
+        },
+        info: {
+            venue: mDoc.info?.venue || '-',
+            date: mDoc.info?.date || '-',
+            competition: mDoc.info?.competition || '-',
+            referee: mDoc.info?.referee || '-',
+            duration: durMin,
+            periods: Number(mDoc.info?.periods) || 2
+        },
+        scoreA: Number(mDoc.summaryScoreA) || 0,
+        scoreB: Number(mDoc.summaryScoreB) || 0,
+        scoreDeltaA: Number(mDoc.scoreDeltaA) || 0,
+        scoreDeltaB: Number(mDoc.scoreDeltaB) || 0,
+        currentPeriod: Number(timer.half) || 1,
+        timer: {
+            running: Boolean(timer.running),
+            startedAt: timer.startedAt ?? null,
+            elapsedSec: Number(timer.elapsedSec) || 0,
+            half: Number(timer.half) || 1
+        },
+        timeLeft: computeLiveTimeLeft(timer),
+        timeoutsA: 3,
+        timeoutsB: 3,
+        sideSwapped: Boolean(mDoc.sideSwapped),
+        status: mDoc.status || 'live',
+        isFinished: mDoc.status === 'finished',
+        finishedAt: mDoc.finishedAt || null,
+        events: prevEvents
+    };
+}
+
+function startLocalTimerTicker() {
+    if (timerInterval) clearInterval(timerInterval);
+    timerInterval = setInterval(() => {
+        if (!matchData || !matchData.timer?.running) {
+            clearInterval(timerInterval);
+            timerInterval = null;
+            isRunning = false;
+            updateTimerButtonUI();
+            updateTimerDisplay();
+            return;
+        }
+        const left = computeLiveTimeLeft(matchData.timer);
+        matchData.timeLeft = left;
+        updateTimerDisplay();
+        saveState();
+
+        if (left === 120 && lastWarnedSec !== 120) { lastWarnedSec = 120; showToast('⏱ 2 menit tersisa!', 'warning'); }
+        if (left === 30 && lastWarnedSec !== 30)   { lastWarnedSec = 30;  showToast('⏱ 30 detik tersisa!', 'warning'); }
+        if (left <= 0) {
+            clearInterval(timerInterval);
+            timerInterval = null;
+            isRunning = false;
+            matchData.timer.running = false;
+            matchData.timer.startedAt = null;
+            matchData.timer.elapsedSec = getTotalDurationSec();
+            updateTimerButtonUI();
+            updateTimerDisplay();
+            syncTimerToFirestore();
+            showToast('⏱ Waktu habis! Babak ' + matchData.currentPeriod + ' selesai.', 'warning');
+        }
+    }, 500);
+}
+
+function updateTimerButtonUI() {
+    const btn = document.getElementById('timer-btn');
+    if (!btn) return;
+    btn.innerText = isRunning ? 'STOP' : 'START';
+    btn.className = 'btn-timer-toggle ' + (isRunning ? 'stop' : 'start');
+}
+
+function applySyncedTimer(timerObj) {
+    if (!matchData || !timerObj) return;
+    matchData.timer = {
+        running: Boolean(timerObj.running),
+        startedAt: timerObj.startedAt ?? null,
+        elapsedSec: Number(timerObj.elapsedSec) || 0,
+        half: Number(timerObj.half) || matchData.currentPeriod || 1
+    };
+    matchData.currentPeriod = matchData.timer.half;
+    matchData.timeLeft = computeLiveTimeLeft(matchData.timer);
+    isRunning = matchData.timer.running && matchData.timeLeft > 0;
+    updateTimerButtonUI();
+    updateTimerDisplay();
+    if (isRunning) {
+        startLocalTimerTicker();
+    } else if (timerInterval) {
+        clearInterval(timerInterval);
+        timerInterval = null;
+    }
+}
+
+async function syncTimerToFirestore() {
+    if (!activeMatchCode || !matchData?.timer) return;
+    try {
+        const fb = await getFirebase();
+        if (fb) {
+            await fb.updateMatchFields(activeMatchCode, { timer: matchData.timer });
+        }
+    } catch (err) {
+        console.warn('Firestore timer sync offline (tersimpan lokal):', err);
+    }
+}
+
+async function attachRealtimeMatchSync(matchCode) {
+    const fb = await getFirebase();
+    if (!fb || !matchCode) {
+        updateSyncStatusUI(false, activeMatchCode || 'LOCAL');
+        return;
+    }
+
+    if (firestoreUnsub) {
+        firestoreUnsub();
+        firestoreUnsub = null;
+    }
+
+    activeMatchCode = fb.normalizeMatchCode(matchCode);
+    updateSyncStatusUI(false, activeMatchCode);
+
+    // Ensure match doc exists in Firestore if we created it locally first
+    try {
+        const existing = await fb.getMatchWithEvents(activeMatchCode);
+        if (!existing && matchData) {
+            await fb.createMatchDocument(activeMatchCode, matchData);
+        }
+    } catch (err) {
+        console.warn('Firestore initial check offline:', err);
+    }
+
+    let gotMatchOnce = false;
+    firestoreUnsub = fb.subscribeToMatch(activeMatchCode, {
+        onMatchDoc: (mDoc, meta) => {
+            gotMatchOnce = true;
+            if (!mDoc) {
+                if (!matchData) {
+                    alert(`Match "${activeMatchCode}" tidak ditemukan di Firestore.`);
+                    window.location.href = 'index.html';
+                }
+                return;
+            }
+            const isFromCacheOnly = Boolean(meta?.fromCache) && !navigator.onLine;
+            updateSyncStatusUI(!isFromCacheOnly, activeMatchCode);
+
+            hydrateMatchDataFromFirestoreDoc(mDoc);
+            applySyncedTimer(mDoc.timer);
+            recomputeStateFromEvents(chronoEvents);
+            saveState();
+            renderAll();
+            renderLog();
+            updateStats();
+            updateTimeoutDisplay();
+        },
+        onEvents: (eventsList, meta) => {
+            if (!matchData) {
+                chronoEvents = eventsList;
+                return;
+            }
+            const isFromCacheOnly = Boolean(meta?.fromCache) && !navigator.onLine;
+            if (gotMatchOnce) updateSyncStatusUI(!isFromCacheOnly, activeMatchCode);
+
+            recomputeStateFromEvents(eventsList);
+            saveState();
+            renderAll();
+            renderLog();
+            updateStats();
+            updateTimeoutDisplay();
+        },
+        onError: (err) => {
+            console.warn('Firestore realtime listener warning:', err);
+            updateSyncStatusUI(false, activeMatchCode + ' (OFFLINE)');
+        }
+    });
+}
+
 // ============================================================
 // INIT
 // ============================================================
-document.addEventListener('DOMContentLoaded', () => {
-    const raw = localStorage.getItem('matchData');
-    if (!raw) {
+document.addEventListener('DOMContentLoaded', async () => {
+    renderCourtSVG();
+
+    const params = new URLSearchParams(window.location.search);
+    const urlMatchParam = params.get('match');
+    const rawLocal = localStorage.getItem('matchData');
+    let localMd = null;
+    if (rawLocal) {
+        try { localMd = JSON.parse(rawLocal); } catch { localMd = null; }
+    }
+
+    if (urlMatchParam) {
+        activeMatchCode = urlMatchParam.trim().toUpperCase();
+        if (localMd && localMd.matchCode && localMd.matchCode.toUpperCase() === activeMatchCode) {
+            matchData = localMd;
+        }
+    } else if (localMd) {
+        matchData = localMd;
+        activeMatchCode = localMd.matchCode || ('AWIM-' + Math.floor(1000 + Math.random() * 9000));
+        matchData.matchCode = activeMatchCode;
+        // Reflect Match Code into URL cleanly without reload
+        try {
+            window.history.replaceState({}, '', `?match=${encodeURIComponent(activeMatchCode)}`);
+        } catch (e) {}
+    }
+
+    if (!matchData && !activeMatchCode) {
         alert('Tidak ada data pertandingan. Kembali ke Setup.');
         window.location.href = 'index.html';
         return;
     }
-    matchData = JSON.parse(raw);
-    if (!matchData.events)        matchData.events = [];
-    if (!matchData.scoreA)        matchData.scoreA = 0;
-    if (!matchData.scoreB)        matchData.scoreB = 0;
-    if (!matchData.currentPeriod) matchData.currentPeriod = 1;
-    if (matchData.timeLeft == null)
-        matchData.timeLeft = (matchData.info.duration || 30) * 60;
 
-    timeoutsA = matchData.timeoutsA ?? 3;
-    timeoutsB = matchData.timeoutsB ?? 3;
+    if (matchData) {
+        if (!matchData.events)        matchData.events = [];
+        if (!matchData.scoreA)        matchData.scoreA = 0;
+        if (!matchData.scoreB)        matchData.scoreB = 0;
+        if (!matchData.currentPeriod) matchData.currentPeriod = 1;
+        if (matchData.timeLeft == null)
+            matchData.timeLeft = (matchData.info?.duration || 30) * 60;
+        if (!matchData.timer) {
+            const tot = (matchData.info?.duration || 30) * 60;
+            matchData.timer = { running: false, startedAt: null, elapsedSec: Math.max(0, tot - matchData.timeLeft), half: matchData.currentPeriod };
+        }
+        ensureInitialPlayerStates();
+        chronoEvents = [...matchData.events].reverse();
+        if (chronoEvents.length > 0) recomputeStateFromEvents(chronoEvents);
+        timeoutsA = matchData.timeoutsA ?? 3;
+        timeoutsB = matchData.timeoutsB ?? 3;
 
-    renderAll();
-    renderCourtSVG();
-    updateTimerDisplay();
-    renderLog();
-    updateStats();
-    updateTimeoutDisplay();
+        renderAll();
+        applySyncedTimer(matchData.timer);
+        renderLog();
+        updateStats();
+        updateTimeoutDisplay();
+    } else {
+        // Joining a remote match via ?match=AWIM-XXXX on a fresh device (e.g. iPad)
+        updateSyncStatusUI(false, activeMatchCode);
+        showToast(`🔗 Menghubungkan ke Match ${activeMatchCode}...`, 'warning');
+    }
+
+    await attachRealtimeMatchSync(activeMatchCode);
 });
 
 // ============================================================
@@ -280,19 +679,21 @@ function renderRoster(team) {
                         inP = dragP;
                     }
 
-                    addEvent({
+                    const subEvent = {
                         type: 'SUB',
                         team: team,
                         teamName: teamData.name,
+                        playerId: inP ? String(inP.nomor) : null,
+                        playerName: inP ? inP.nama : null,
+                        playerNumber: inP ? String(inP.nomor) : null,
                         subOut: outP,
                         subIn: inP,
+                        matchTime: getFormattedTime(),
                         time: getFormattedTime(),
+                        half: matchData.currentPeriod,
                         period: matchData.currentPeriod
-                    });
-
-                    saveState();
-                    renderRoster(team);
-                    renderLog();
+                    };
+                    addEvent(subEvent);
                     showToast(`⇄ SUB: #${outP.nomor} → #${inP.nomor} (${teamData.name})`, 'success');
                 }
             } catch (err) {
@@ -348,39 +749,46 @@ function updateTimerDisplay() {
     el.className  = 'timer-display ' + (isRunning ? 'running' : 'stopped');
 }
 function toggleTimer() {
-    const btn = document.getElementById('timer-btn');
-    if (isRunning) {
-        clearInterval(timerInterval);
-        btn.innerText   = 'START';
-        btn.className   = 'btn-timer-toggle start';
-        isRunning = false;
-    } else {
-        timerInterval = setInterval(() => {
-            if (matchData.timeLeft > 0) {
-                matchData.timeLeft--;
-                updateTimerDisplay();
-                saveState();
-                if (matchData.timeLeft === 120) showToast('⏱ 2 menit tersisa!', 'warning');
-                if (matchData.timeLeft === 30)  showToast('⏱ 30 detik tersisa!', 'warning');
-            } else {
-                clearInterval(timerInterval);
-                isRunning = false;
-                btn.innerText = 'START';
-                btn.className = 'btn-timer-toggle start';
-                updateTimerDisplay();
-                showToast('⏱ Waktu habis! Babak ' + matchData.currentPeriod + ' selesai.', 'warning');
-            }
-        }, 1000);
-        btn.innerText = 'STOP';
-        btn.className = 'btn-timer-toggle stop';
-        isRunning = true;
+    if (!matchData) return;
+    const totalSec = getTotalDurationSec();
+    if (!matchData.timer) {
+        matchData.timer = { running: false, startedAt: null, elapsedSec: Math.max(0, totalSec - matchData.timeLeft), half: matchData.currentPeriod };
     }
-    updateTimerDisplay();
-}
-function adjustTimer(delta) {
-    matchData.timeLeft = Math.max(0, matchData.timeLeft + delta);
+    if (isRunning) {
+        // Freeze elapsed seconds accurately & push single update to Firestore
+        const curLeft = computeLiveTimeLeft(matchData.timer);
+        matchData.timer.elapsedSec = Math.max(0, totalSec - curLeft);
+        matchData.timer.running = false;
+        matchData.timer.startedAt = null;
+        matchData.timeLeft = curLeft;
+        isRunning = false;
+        if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+    } else {
+        if (matchData.timeLeft <= 0) return;
+        matchData.timer.elapsedSec = Math.max(0, totalSec - matchData.timeLeft);
+        matchData.timer.running = true;
+        matchData.timer.startedAt = Date.now();
+        matchData.timer.half = matchData.currentPeriod;
+        isRunning = true;
+        startLocalTimerTicker();
+    }
+    updateTimerButtonUI();
     updateTimerDisplay();
     saveState();
+    syncTimerToFirestore();
+}
+function adjustTimer(delta) {
+    if (!matchData) return;
+    const totalSec = getTotalDurationSec();
+    const curLeft = computeLiveTimeLeft(matchData.timer);
+    const nextLeft = Math.max(0, Math.min(totalSec, curLeft + delta));
+    matchData.timeLeft = nextLeft;
+    if (!matchData.timer) matchData.timer = { running: false, startedAt: null, elapsedSec: 0, half: matchData.currentPeriod };
+    matchData.timer.elapsedSec = Math.max(0, totalSec - nextLeft);
+    if (matchData.timer.running) matchData.timer.startedAt = Date.now();
+    updateTimerDisplay();
+    saveState();
+    syncTimerToFirestore();
 }
 
 // ============================================================
@@ -391,12 +799,16 @@ function confirmNextPeriod() {
     endPeriod();
 }
 function endPeriod() {
-    clearInterval(timerInterval);
+    if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
     isRunning = false;
-    const btn = document.getElementById('timer-btn');
-    btn.innerText = 'START';
-    btn.className = 'btn-timer-toggle start';
-    addEvent({ type: 'PERIOD_END', period: matchData.currentPeriod, time: getFormattedTime() });
+    if (matchData.timer) {
+        matchData.timer.elapsedSec = Math.max(0, getTotalDurationSec() - matchData.timeLeft);
+        matchData.timer.running = false;
+        matchData.timer.startedAt = null;
+        syncTimerToFirestore();
+    }
+    updateTimerButtonUI();
+    addEvent({ type: 'PERIOD_END', half: matchData.currentPeriod, period: matchData.currentPeriod, matchTime: getFormattedTime(), time: getFormattedTime() });
 
     document.getElementById('period-overlay-title').innerText  = 'BABAK ' + matchData.currentPeriod;
     document.getElementById('period-overlay-sub').innerText    = 'AKHIR BABAK';
@@ -407,26 +819,27 @@ function startNextPeriod() {
     const maxPeriods = matchData.info.periods || 2;
     if (matchData.currentPeriod >= maxPeriods) { endMatch(); return; }
     matchData.currentPeriod++;
-    matchData.timeLeft  = (matchData.info.duration || 30) * 60;
+    matchData.timeLeft = getTotalDurationSec();
+    matchData.timer = { running: false, startedAt: null, elapsedSec: 0, half: matchData.currentPeriod };
     timeoutsA = timeoutsB = 3;
     matchData.timeoutsA = matchData.timeoutsB = 3;
-// Swap teams for side change
-const _tempTeam = matchData.teamA;
-matchData.teamA = matchData.teamB;
-matchData.teamB = _tempTeam;
+    matchData.sideSwapped = !matchData.sideSwapped;
+    lastWarnedSec = null;
 
-// Swap scores
-const _tempScore = matchData.scoreA;
-matchData.scoreA = matchData.scoreB;
-matchData.scoreB = _tempScore;
-
-// Swap timeout counters
-const _tempTimeouts = timeoutsA;
-timeoutsA = timeoutsB;
-timeoutsB = _tempTimeouts;
     document.getElementById('period-overlay').classList.remove('show');
-    addEvent({ type: 'PERIOD_START', period: matchData.currentPeriod, time: getFormattedTime() });
+    addEvent({ type: 'PERIOD_START', half: matchData.currentPeriod, period: matchData.currentPeriod, matchTime: getFormattedTime(), time: getFormattedTime() });
     saveState();
+    (async () => {
+        try {
+            const fb = await getFirebase();
+            if (fb && activeMatchCode) {
+                await fb.updateMatchFields(activeMatchCode, {
+                    timer: matchData.timer,
+                    sideSwapped: matchData.sideSwapped
+                });
+            }
+        } catch (err) { console.warn('Firestore period sync offline:', err); }
+    })();
     renderAll();
     updateTimerDisplay();
     updateTimeoutDisplay();
@@ -434,47 +847,49 @@ timeoutsB = _tempTimeouts;
     showToast('Babak ' + matchData.currentPeriod + ' dimulai!', 'success');
 }
 function endMatch() {
-    clearInterval(timerInterval);
+    if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
     isRunning = false;
+    updateTimerButtonUI();
     document.getElementById('period-overlay').classList.remove('show');
 
     // --- Tandai pertandingan selesai ---
     matchData.isFinished = true;
+    matchData.status = 'finished';
     matchData.finishedAt = new Date().toISOString();
-    addEvent({ type: 'MATCH_END', time: getFormattedTime(), period: matchData.currentPeriod, scoreA: matchData.scoreA, scoreB: matchData.scoreB });
+    if (matchData.timer) {
+        matchData.timer.running = false;
+        matchData.timer.startedAt = null;
+        matchData.timer.elapsedSec = Math.max(0, getTotalDurationSec() - matchData.timeLeft);
+    }
+    addEvent({ type: 'MATCH_END', matchTime: getFormattedTime(), time: getFormattedTime(), half: matchData.currentPeriod, period: matchData.currentPeriod, scoreA: matchData.scoreA, scoreB: matchData.scoreB });
     saveState();
 
-    // --- Simpan ke matchHistory (max 10) ---
+    // --- Simpan ke matchHistory lokal (max 10) ---
     try {
         const history = JSON.parse(localStorage.getItem('matchHistory') || '[]');
-        history.unshift(JSON.parse(JSON.stringify(matchData)));
-        if (history.length > 10) history.length = 10;
-        localStorage.setItem('matchHistory', JSON.stringify(history));
+        const filtered = history.filter(h => !matchData.matchCode || h.matchCode !== matchData.matchCode);
+        filtered.unshift(JSON.parse(JSON.stringify(matchData)));
+        if (filtered.length > 10) filtered.length = 10;
+        localStorage.setItem('matchHistory', JSON.stringify(filtered));
     } catch (e) {
         console.warn('Gagal menyimpan riwayat pertandingan:', e);
     }
 
-    // --- Opsional: push ke Supabase (non-blocking) ---
+    // --- Update status selesai di Firestore `matches/{matchId}` ---
     (async () => {
         try {
-            if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-                const payload = {
-                    team_a_name:   matchData.teamA?.name   || 'Team A',
-                    team_b_name:   matchData.teamB?.name   || 'Team B',
-                    score_a:       matchData.scoreA,
-                    score_b:       matchData.scoreB,
-                    competition:   matchData.info?.competition || null,
-                    venue:         matchData.info?.venue        || null,
-                    match_date:    matchData.info?.date         || null,
-                    periods:       matchData.info?.periods      || 2,
-                    duration:      matchData.info?.duration     || 30,
-                    finished_at:   matchData.finishedAt,
-                    match_data:    JSON.stringify(matchData)
-                };
-                await supabaseClient.from('match_history').insert([payload]);
+            const fb = await getFirebase();
+            if (fb && activeMatchCode) {
+                await fb.updateMatchFields(activeMatchCode, {
+                    status: 'finished',
+                    finishedAt: matchData.finishedAt,
+                    summaryScoreA: matchData.scoreA,
+                    summaryScoreB: matchData.scoreB,
+                    timer: matchData.timer
+                });
             }
-        } catch (supErr) {
-            console.warn('Supabase push gagal (offline mode):', supErr);
+        } catch (fbErr) {
+            console.warn('Firestore endMatch update gagal (offline mode):', fbErr);
         }
     })();
 
@@ -548,9 +963,15 @@ function endMatchGoHome() {
     window.location.href = 'index.html';
 }
 
+function openLiveReport() {
+    saveState();
+    const suffix = activeMatchCode ? `?match=${encodeURIComponent(activeMatchCode)}` : '';
+    window.open('report.html' + suffix, 'awim_report');
+}
+
 function endMatchOpenReport() {
     document.getElementById('modal-end-match').classList.remove('show');
-    window.open('report.html', 'awim_report');
+    openLiveReport();
 }
 
 // ============================================================
@@ -815,7 +1236,7 @@ function closeActionModal() { closeStep1(); closeStep2(); closeStep3(); }
 function confirmAction() {}
 
 // ============================================================
-// PROSES AKSI
+// PROSES AKSI (APPEND-ONLY EVENT SOURCING FOR MULTI-DEVICE SYNC)
 // ============================================================
 function processAction(team, type, player, subtype, attackType, zone) {
     const data     = team === 'A' ? matchData.teamA : matchData.teamB;
@@ -823,10 +1244,8 @@ function processAction(team, type, player, subtype, attackType, zone) {
     const timeNow  = getFormattedTime();
     let opponentGKNumber = null;
 
-    // Update skor & Toast feedback
+    // Toast feedback & pre-check escalations/auto-GK save before appending event
     if (type === 'GOAL') {
-        if (team === 'A') { matchData.scoreA++; document.getElementById('score-home').innerText = matchData.scoreA; }
-        else              { matchData.scoreB++; document.getElementById('score-away').innerText = matchData.scoreB; }
         const atStr = attackType ? ` · ⚡${attackType}` : '';
         const zoneStr = zone ? ` · 📍${zone}` : '';
         showToast(`⚽ GOAL! ${teamName.toUpperCase()} — ${subtype||''}${atStr}${zoneStr}`, 'success');
@@ -835,115 +1254,75 @@ function processAction(team, type, player, subtype, attackType, zone) {
         const atStr = attackType ? ` · ⚡${attackType}` : '';
         const zoneStr = zone ? ` · 📍${zone}` : '';
         showToast(`✕ MISS! ${teamName.toUpperCase()} — ${subtype||''}${atStr}${zoneStr}`, 'warning');
+        if (zone && INNER_GOAL_ZONES.includes(zone)) {
+            const oppTeamChar = team === 'A' ? 'B' : 'A';
+            const oppData = oppTeamChar === 'A' ? matchData.teamA : matchData.teamB;
+            const activeGK = (oppData.players || []).find(p => p.posisi === 'GK' && (oppData.playerState || {})[p.nomor] === 'court');
+            if (activeGK) {
+                opponentGKNumber = String(activeGK.nomor);
+                setTimeout(() => {
+                    showToast(`🧤 Save Otomatis GK #${activeGK.nomor} ${activeGK.nama} (Tim ${oppData.name.toUpperCase()})!`, 'success');
+                }, 500);
+            }
+        }
     }
     if (type === 'SAVE') {
         showToast(`🧤 SAVE! ${teamName.toUpperCase()} — ${subtype||''}`, 'success');
     }
 
-    // Statistik pemain individual
-    if (player) {
-        if (!data.stats) data.stats = {};
-        if (!data.stats[player.nomor])
-            data.stats[player.nomor] = { goals:0, misses:0, saves:0, fouls:0, yellowCards:0, twoMins:0, redCard:false, blueCard:false };
+    if (player && type === 'FOUL') {
+        const st = (data.stats || {})[player.nomor] || {};
+        let finalSubtype = subtype;
 
-        const st = data.stats[player.nomor];
-        if (type === 'GOAL') st.goals++;
-        if (type === 'MISS') {
-            st.misses++;
-            // Catat miss penalti secara terpisah
-            if (subtype === 'Penalti') st.missPenalti = (st.missPenalti || 0) + 1;
-            // Hitung save otomatis untuk GK lawan jika miss diarahkan ke dalam gawang
-            const INNER_GOAL_ZONES = [
-                'Atas Kiri', 'Atas Tengah', 'Atas Kanan',
-                'Tengah Kiri', 'Tengah', 'Tengah Kanan',
-                'Bawah Kiri', 'Bawah Tengah', 'Bawah Kanan'
-            ];
-            if (zone && INNER_GOAL_ZONES.includes(zone)) {
-                const oppTeamChar = team === 'A' ? 'B' : 'A';
-                const oppData = oppTeamChar === 'A' ? matchData.teamA : matchData.teamB;
-                const oppPlayers = oppData.players || [];
-                const oppState = oppData.playerState || {};
-                const activeGK = oppPlayers.find(p => p.posisi === 'GK' && oppState[p.nomor] === 'court');
-
-                if (activeGK) {
-                    opponentGKNumber = activeGK.nomor;
-                    if (!oppData.stats) oppData.stats = {};
-                    if (!oppData.stats[opponentGKNumber]) {
-                        oppData.stats[opponentGKNumber] = { goals:0, misses:0, saves:0, fouls:0, yellowCards:0, twoMins:0, redCard:false, blueCard:false };
-                    }
-                    oppData.stats[opponentGKNumber].saves++;
-                    setTimeout(() => {
-                        showToast(`🧤 Save Otomatis GK #${activeGK.nomor} ${activeGK.nama} (Tim ${oppData.name.toUpperCase()})!`, 'success');
-                    }, 500);
-                }
+        // 1. Eskalasi Kartu Kuning jika total kartu kuning tim sudah mencapai 2
+        if (finalSubtype === 'Kartu Kuning') {
+            let totalYellowCards = 0;
+            for (const pNomor in (data.stats || {})) {
+                totalYellowCards += (data.stats[pNomor].yellowCards || 0);
+            }
+            if (totalYellowCards >= 2) {
+                finalSubtype = '2 Menit';
+                showToast(`⚠️ Kartu Kuning tim sudah mencapai limit (2). Otomatis eskalasi ke 2 Menit!`, 'warning');
             }
         }
-        if (type === 'SAVE') st.saves++;
-        if (type === 'FOUL') {
-            st.fouls++;
-            let finalSubtype = subtype;
-
-            // 1. Eskalasi Kartu Kuning jika total kartu kuning tim sudah mencapai 2
-            if (finalSubtype === 'Kartu Kuning') {
-                let totalYellowCards = 0;
-                for (const pNomor in data.stats) {
-                    totalYellowCards += (data.stats[pNomor].yellowCards || 0);
-                }
-                if (totalYellowCards >= 2) {
-                    finalSubtype = '2 Menit';
-                    showToast(`⚠️ Kartu Kuning tim sudah mencapai limit (2). Otomatis eskalasi ke 2 Menit!`, 'warning');
-                }
-            }
-
-            // 2. Eskalasi 2 Menit jika individu sudah 2x suspend
-            if (finalSubtype === '2 Menit') {
-                if ((st.twoMins || 0) >= 2) {
-                    finalSubtype = 'Kartu Merah';
-                    showToast(`⚠️ #${player.nomor} ${player.nama} sudah 2x suspend. Otomatis eskalasi ke Kartu Merah!`, 'error');
-                }
-            }
-
-            // 3. Proses efek berdasarkan subtype yang sudah dieskalasi
-            if (finalSubtype === 'Kartu Kuning') {
-                st.yellowCards++;
-                showToast(`🟨 Kartu Kuning: #${player.nomor} ${player.nama}`, 'warning');
-            } else if (finalSubtype === '2 Menit') {
-                st.twoMins++;
-                showToast(`⏱ 2 Menit: #${player.nomor} ${player.nama}`, 'warning');
-            } else if (finalSubtype === 'Kartu Merah') {
-                st.redCard = true;
-                showToast(`🟥 Kartu Merah: #${player.nomor} ${player.nama} — DIKELUARKAN`, 'error');
-            } else if (finalSubtype === 'Kartu Biru') {
-                st.blueCard = true;
-                showToast(`🔵 Kartu Biru: #${player.nomor} ${player.nama} — DISKUALIFIKASI`, 'error');
-            }
-
-            // Update subtype agar log mencatat sanksi akhir yang telah dieskalasi
-            subtype = finalSubtype;
+        // 2. Eskalasi 2 Menit jika individu sudah 2x suspend
+        if (finalSubtype === '2 Menit' && (st.twoMins || 0) >= 2) {
+            finalSubtype = 'Kartu Merah';
+            showToast(`⚠️ #${player.nomor} ${player.nama} sudah 2x suspend. Otomatis eskalasi ke Kartu Merah!`, 'error');
         }
+
+        if (finalSubtype === 'Kartu Kuning') showToast(`🟨 Kartu Kuning: #${player.nomor} ${player.nama}`, 'warning');
+        else if (finalSubtype === '2 Menit') showToast(`⏱ 2 Menit: #${player.nomor} ${player.nama}`, 'warning');
+        else if (finalSubtype === 'Kartu Merah') showToast(`🟥 Kartu Merah: #${player.nomor} ${player.nama} — DIKELUARKAN`, 'error');
+        else if (finalSubtype === 'Kartu Biru') showToast(`🔵 Kartu Biru: #${player.nomor} ${player.nama} — DISKUALIFIKASI`, 'error');
+
+        subtype = finalSubtype;
     }
 
-    // Tambah ke log (dengan zone)
+    // Append-only event (automatically recomputes score/stats locally & syncs to Firestore!)
     addEvent({
-        type, team, teamName,
-        player:  player  ? { nomor: player.nomor, nama: player.nama } : null,
-        subtype: subtype || null,
-        attackType: attackType || null,
-        zone:    zone    || null,
-        courtZone: selectedCourtZone,
-        time:    timeNow,
-        period:  matchData.currentPeriod
+        type,
+        team,
+        teamName,
+        playerId:     player ? String(player.nomor) : null,
+        playerName:   player ? player.nama : null,
+        playerNumber: player ? String(player.nomor) : null,
+        player:       player ? { nomor: String(player.nomor), nama: player.nama } : null,
+        subtype:      subtype || null,
+        attackType:   attackType || null,
+        zone:         zone || null,
+        courtZone:    selectedCourtZone || null,
+        opponentGKNumber,
+        matchTime:    timeNow,
+        time:         timeNow,
+        half:         matchData.currentPeriod,
+        period:       matchData.currentPeriod
     });
 
     // Reset pemain terpilih di roster
     if (team === 'A') selectedPlayerA = null;
     else selectedPlayerB = null;
     document.getElementById('selected-info-' + team).innerText = 'Pilih pemain';
-
-    saveState();
-    renderRoster(team);
-    renderLog();
-    updateStats();
     resetCourtZone();
 }
 
@@ -953,14 +1332,22 @@ function processAction(team, type, player, subtype, attackType, zone) {
 function quickGoal(team) {
     const name = team === 'A' ? matchData.teamA.name : matchData.teamB.name;
     if (!confirm(`Catat GOAL untuk ${name}? (Quick — tanpa detail pemain/jenis)`)) return;
-    // Proses langsung tanpa modal
     const timeNow = getFormattedTime();
-    if (team === 'A') { matchData.scoreA++; document.getElementById('score-home').innerText = matchData.scoreA; }
-    else              { matchData.scoreB++; document.getElementById('score-away').innerText = matchData.scoreB; }
-    addEvent({ type:'GOAL', team, teamName: name, player: null, subtype: 'Quick Goal', attackType: null, time: timeNow, period: matchData.currentPeriod });
-    saveState();
-    renderLog();
-    updateStats();
+    addEvent({
+        type: 'GOAL',
+        team,
+        teamName: name,
+        playerId: null,
+        playerName: null,
+        playerNumber: null,
+        player: null,
+        subtype: 'Quick Goal',
+        attackType: null,
+        matchTime: timeNow,
+        time: timeNow,
+        half: matchData.currentPeriod,
+        period: matchData.currentPeriod
+    });
     showToast(`⚽ GOAL! ${name.toUpperCase()} (Quick)`, 'success');
 }
 
@@ -973,13 +1360,16 @@ function callTimeout(team) {
     if (remaining <= 0) { showToast('Timeout habis!', 'error'); return; }
     if (!confirm(`TIME OUT untuk ${teamName}? (Sisa: ${remaining})`)) return;
 
-    if (team === 'A') { timeoutsA--; matchData.timeoutsA = timeoutsA; }
-    else              { timeoutsB--; matchData.timeoutsB = timeoutsB; }
-
-    addEvent({ type: 'TIMEOUT', team, teamName, time: getFormattedTime(), period: matchData.currentPeriod });
-    updateTimeoutDisplay();
-    saveState();
-    renderLog();
+    const timeNow = getFormattedTime();
+    addEvent({
+        type: 'TIMEOUT',
+        team,
+        teamName,
+        matchTime: timeNow,
+        time: timeNow,
+        half: matchData.currentPeriod,
+        period: matchData.currentPeriod
+    });
     showToast(`⏸ TIME OUT — ${teamName} (sisa: ${team==='A'?timeoutsA:timeoutsB})`, 'warning');
 }
 function updateTimeoutDisplay() {
@@ -1020,28 +1410,65 @@ function confirmSubstitution() {
     const outNo = document.getElementById('sub-out-select').value;
     const inNo  = document.getElementById('sub-in-select').value;
     const data  = subTeam === 'A' ? matchData.teamA : matchData.teamB;
-
-    data.playerState[outNo] = 'bench';
-    data.playerState[inNo]  = 'court';
+    const teamKey = subTeam;
 
     const outP = data.players.find(p => p.nomor === outNo);
     const inP  = data.players.find(p => p.nomor === inNo);
+    const timeNow = getFormattedTime();
 
-    addEvent({ type:'SUB', team:subTeam, teamName:data.name, subOut:outP, subIn:inP, time:getFormattedTime(), period:matchData.currentPeriod });
     closeSubModal();
-    saveState();
-    renderRoster(subTeam);
-    renderLog();
+    addEvent({
+        type: 'SUB',
+        team: teamKey,
+        teamName: data.name,
+        playerId: inP ? String(inP.nomor) : null,
+        playerName: inP ? inP.nama : null,
+        playerNumber: inP ? String(inP.nomor) : null,
+        subOut: outP,
+        subIn: inP,
+        matchTime: timeNow,
+        time: timeNow,
+        half: matchData.currentPeriod,
+        period: matchData.currentPeriod
+    });
     showToast(`⇄ SUB: #${outNo} → #${inNo} (${data.name})`, 'success');
 }
 
-
-
 // ============================================================
-// EVENT LOG
+// EVENT LOG (APPEND-ONLY FIRESTORE WRITER + OPTIMISTIC RECOMPUTE)
 // ============================================================
 function addEvent(event) {
-    matchData.events.unshift(event);
+    const enriched = {
+        ...event,
+        clientTs: event.clientTs || Date.now(),
+        matchTime: event.matchTime || event.time || getFormattedTime(),
+        time: event.time || event.matchTime || getFormattedTime(),
+        half: event.half || event.period || matchData.currentPeriod,
+        period: event.period || event.half || matchData.currentPeriod,
+        deviceId: window.AWIMFirebase ? window.AWIMFirebase.getDeviceId() : 'LOCAL'
+    };
+
+    // Optimistic local append & deterministic recomputation for instant 0ms UI update
+    chronoEvents.push(enriched);
+    recomputeStateFromEvents(chronoEvents);
+    saveState();
+    renderAll();
+    renderLog();
+    updateStats();
+    updateTimeoutDisplay();
+
+    // Append to Firestore `matches/{matchId}/events` (anti-conflict!)
+    (async () => {
+        try {
+            const fb = await getFirebase();
+            if (fb && activeMatchCode) {
+                const docId = await fb.appendMatchEvent(activeMatchCode, enriched);
+                if (docId) enriched.eventId = docId;
+            }
+        } catch (err) {
+            console.warn('Firestore appendEvent offline (diantrekan lokal):', err);
+        }
+    })();
 }
 
 const EVENT_ICONS = {
@@ -1154,62 +1581,39 @@ function openUndoModal() {
 function closeUndoModal() {
     document.getElementById('modal-undo').classList.remove('show');
 }
-function undoEvent(idx) {
+async function undoEvent(idx) {
     const ev = matchData.events[idx];
     if (!ev) return;
 
-    // Batalkan skor
-    if (ev.type === 'GOAL') {
-        if (ev.team === 'A') { matchData.scoreA = Math.max(0, matchData.scoreA - 1); document.getElementById('score-home').innerText = matchData.scoreA; }
-        else                 { matchData.scoreB = Math.max(0, matchData.scoreB - 1); document.getElementById('score-away').innerText = matchData.scoreB; }
-    }
-
-    // Batalkan statistik pemain
-    if (ev.player) {
-        const st = ev.team === 'A' ? matchData.teamA.stats : matchData.teamB.stats;
-        if (st && st[ev.player.nomor]) {
-            const s = st[ev.player.nomor];
-            if (ev.type === 'GOAL' && s.goals   > 0) s.goals--;
-            if (ev.type === 'MISS' && s.misses  > 0) {
-                s.misses--;
-                // Kembalikan save GK lawan yang otomatis dicatat
-                const INNER_GOAL_ZONES = [
-                    'Atas Kiri','Atas Tengah','Atas Kanan',
-                    'Tengah Kiri','Tengah','Tengah Kanan',
-                    'Bawah Kiri','Bawah Tengah','Bawah Kanan'
-                ];
-                if (ev.zone && INNER_GOAL_ZONES.includes(ev.zone)) {
-                    const oppData = ev.team === 'A' ? matchData.teamB : matchData.teamA;
-                    const oppPlayers = oppData.players || [];
-                    const gkAtTime = oppPlayers.find(p => p.posisi === 'GK');
-                    if (gkAtTime && oppData.stats && oppData.stats[gkAtTime.nomor]) {
-                        const gkSt = oppData.stats[gkAtTime.nomor];
-                        if (gkSt.saves > 0) gkSt.saves--;
-                    }
-                }
-            }
-            if (ev.type === 'SAVE' && s.saves   > 0) s.saves--;
-            if (ev.type === 'FOUL') {
-                if (s.fouls > 0) s.fouls--;
-                if (ev.subtype === 'Kartu Kuning' && s.yellowCards > 0) s.yellowCards--;
-                if (ev.subtype === '2 Menit' && s.twoMins > 0)          s.twoMins--;
-                if (ev.subtype === 'Kartu Merah')                        s.redCard  = false;
-                if (ev.subtype === 'Kartu Biru')                         s.blueCard = false;
-            }
-        }
-    }
-
-    matchData.events.splice(idx, 1);
+    // Remove locally immediately & recompute cleanly from remaining append-only events
+    const targetId = ev.eventId;
+    const targetTs = ev.clientTs;
+    const nextAsc = chronoEvents.filter(item => {
+        if (targetId && item.eventId) return item.eventId !== targetId;
+        return item !== ev && !(targetTs && item.clientTs === targetTs && item.type === ev.type);
+    });
+    recomputeStateFromEvents(nextAsc);
     saveState();
     renderAll();
     renderLog();
     updateStats();
+    updateTimeoutDisplay();
     closeUndoModal();
+
+    // Delete specific event document in Firestore so ALL devices undo in sync!
+    if (targetId && activeMatchCode) {
+        try {
+            const fb = await getFirebase();
+            if (fb) await fb.deleteMatchEvent(activeMatchCode, targetId);
+        } catch (err) {
+            console.warn('Firestore deleteMatchEvent gagal (offline):', err);
+        }
+    }
     showToast('Aksi berhasil dibatalkan.', 'success');
 }
 
 // ============================================================
-// EDIT SKOR MANUAL
+// EDIT SKOR MANUAL (DELTA-BASED SO APPENDED GOALS NEVER CLOBBER IT)
 // ============================================================
 function openScoreEdit() {
     document.getElementById('edit-score-label-A').innerText = matchData.teamA.name;
@@ -1222,13 +1626,73 @@ function closeScoreEdit() {
     document.getElementById('modal-score-edit').classList.remove('show');
 }
 function applyScoreEdit() {
-    matchData.scoreA = parseInt(document.getElementById('edit-score-A').value) || 0;
-    matchData.scoreB = parseInt(document.getElementById('edit-score-B').value) || 0;
-    document.getElementById('score-home').innerText = matchData.scoreA;
-    document.getElementById('score-away').innerText = matchData.scoreB;
+    const desiredA = parseInt(document.getElementById('edit-score-A').value) || 0;
+    const desiredB = parseInt(document.getElementById('edit-score-B').value) || 0;
+    const eventGoalsA = chronoEvents.filter(e => e.type === 'GOAL' && e.team === 'A').length;
+    const eventGoalsB = chronoEvents.filter(e => e.type === 'GOAL' && e.team === 'B').length;
+
+    matchData.scoreDeltaA = desiredA - eventGoalsA;
+    matchData.scoreDeltaB = desiredB - eventGoalsB;
+    recomputeStateFromEvents(chronoEvents);
     saveState();
+    renderAll();
     closeScoreEdit();
+
+    (async () => {
+        try {
+            const fb = await getFirebase();
+            if (fb && activeMatchCode) {
+                await fb.updateMatchFields(activeMatchCode, {
+                    scoreDeltaA: matchData.scoreDeltaA,
+                    scoreDeltaB: matchData.scoreDeltaB
+                });
+            }
+        } catch (err) { console.warn('Firestore scoreDelta sync offline:', err); }
+    })();
     showToast('Skor diperbarui.', 'success');
+}
+
+// ============================================================
+// MULTI-DEVICE MATCH CODE MODAL (SHARE / COPY / JOIN)
+// ============================================================
+function openMatchSyncModal() {
+    const modal = document.getElementById('modal-match-sync');
+    const inp = document.getElementById('stats-join-code-input');
+    if (inp) inp.value = '';
+    updateSyncStatusUI(isFirestoreLive, activeMatchCode || 'LOCAL');
+    if (modal) modal.classList.add('show');
+}
+function closeMatchSyncModal() {
+    document.getElementById('modal-match-sync')?.classList.remove('show');
+}
+function copyCurrentMatchCode() {
+    if (!activeMatchCode) return;
+    navigator.clipboard?.writeText(activeMatchCode).then(
+        () => showToast(`📋 Kode ${activeMatchCode} disalin!`, 'success'),
+        () => prompt('Salin Kode Match:', activeMatchCode)
+    );
+}
+function copyCurrentMatchLink() {
+    if (!activeMatchCode) return;
+    const url = `${window.location.origin}${window.location.pathname}?match=${encodeURIComponent(activeMatchCode)}`;
+    navigator.clipboard?.writeText(url).then(
+        () => showToast(`🔗 Link Gabung Match disalin!`, 'success'),
+        () => prompt('Salin Link Match:', url)
+    );
+}
+function joinAnotherMatchFromStats() {
+    const inp = document.getElementById('stats-join-code-input');
+    let raw = (inp?.value || '').trim();
+    if (!raw) { showToast('Masukkan kode match dulu!', 'warning'); return; }
+    if (raw.includes('match=')) {
+        const m = raw.match(/match=([A-Za-z0-9-]+)/i);
+        if (m) raw = m[1];
+    }
+    const code = window.AWIMFirebase
+        ? window.AWIMFirebase.normalizeMatchCode(raw)
+        : (/^\d{4,6}$/.test(raw) ? 'AWIM-' + raw : raw.toUpperCase().replace(/[^A-Z0-9-]/g, ''));
+    if (!code) { showToast('Kode match tidak valid!', 'error'); return; }
+    window.location.href = `statistik.html?match=${encodeURIComponent(code)}`;
 }
 
 // ============================================================

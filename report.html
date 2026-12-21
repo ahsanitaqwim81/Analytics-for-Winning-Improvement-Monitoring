@@ -1,6 +1,14 @@
 <!DOCTYPE html>
 <html lang="id">
 <head>
+    <!-- Firebase Firestore SDK v10 (Web Modular) -->
+    <script>
+        window.awimFirebaseReady = new Promise(resolve => {
+            window.__resolveAwimFirebaseReady = resolve;
+            setTimeout(() => resolve(window.AWIMFirebase || null), 6000);
+        });
+    </script>
+    <script type="module" src="firebase-config.js"></script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AWIM — Match Report</title>
@@ -2252,14 +2260,118 @@ const GOAL_ZONE_ORDER = [
 // ============================================================
 let md = null;
 
-function loadAndRender() {
+function buildReportMatchFromFirestore(mDoc, events) {
+    const rosterA = mDoc.rosters?.teamA || {};
+    const rosterB = mDoc.rosters?.teamB || {};
+    const playersA = rosterA.players || mDoc.teamA?.players || [];
+    const playersB = rosterB.players || mDoc.teamB?.players || [];
+    const statsA = {}, statsB = {};
+    const stateA = { ...(rosterA.initialPlayerState || rosterA.playerState || {}) };
+    const stateB = { ...(rosterB.initialPlayerState || rosterB.playerState || {}) };
+    let scoreA = Number(mDoc.scoreDeltaA) || 0;
+    let scoreB = Number(mDoc.scoreDeltaB) || 0;
+
+    const ensureSt = (map, num) => {
+        const k = String(num);
+        if (!map[k]) map[k] = { goals:0, misses:0, saves:0, fouls:0, yellowCards:0, twoMins:0, redCard:false, blueCard:false };
+        return map[k];
+    };
+
+    const sorted = [...(events || [])].sort((a, b) => (a.clientTs || 0) - (b.clientTs || 0));
+    sorted.forEach(ev => {
+        const isA = ev.team === 'A';
+        if (ev.type === 'GOAL') { if (isA) scoreA++; else scoreB++; }
+        if (ev.type === 'SUB' && ev.subOut && ev.subIn) {
+            const stMap = isA ? stateA : stateB;
+            stMap[String(ev.subOut.nomor)] = 'bench';
+            stMap[String(ev.subIn.nomor)]  = 'court';
+        }
+        const pNum = ev.player?.nomor ?? ev.playerNumber ?? ev.playerId;
+        if (pNum) {
+            const st = ensureSt(isA ? statsA : statsB, pNum);
+            if (ev.type === 'GOAL') st.goals++;
+            if (ev.type === 'MISS') {
+                st.misses++;
+                if (ev.subtype === 'Penalti') st.missPenalti = (st.missPenalti || 0) + 1;
+                if (ev.zone && GOAL_ZONE_ORDER.includes(ev.zone)) {
+                    const oppPlayers = isA ? playersB : playersA;
+                    const oppState = isA ? stateB : stateA;
+                    const gkNum = ev.opponentGKNumber || oppPlayers.find(p => p.posisi === 'GK' && oppState[p.nomor] === 'court')?.nomor;
+                    if (gkNum) ensureSt(isA ? statsB : statsA, gkNum).saves++;
+                }
+            }
+            if (ev.type === 'SAVE') st.saves++;
+            if (ev.type === 'FOUL') {
+                st.fouls++;
+                if (ev.subtype === 'Kartu Kuning') st.yellowCards++;
+                else if (ev.subtype === '2 Menit') st.twoMins++;
+                else if (ev.subtype === 'Kartu Merah') st.redCard = true;
+                else if (ev.subtype === 'Kartu Biru') st.blueCard = true;
+            }
+        }
+    });
+
+    const durMin = Number(mDoc.info?.duration) || 30;
+    const elapsed = Number(mDoc.timer?.elapsedSec) || 0;
+    return {
+        matchCode: mDoc.matchCode || mDoc.id,
+        info: mDoc.info || { duration: durMin, periods: 2 },
+        scoreA: Math.max(0, scoreA),
+        scoreB: Math.max(0, scoreB),
+        currentPeriod: Number(mDoc.timer?.half) || 1,
+        timeLeft: Math.max(0, durMin * 60 - elapsed),
+        teamA: {
+            name: mDoc.teamA?.name || 'HOME',
+            coach: mDoc.teamA?.coach || 'COACH',
+            color: mDoc.teamA?.color || '#e74c3c',
+            players: playersA,
+            playerState: stateA,
+            stats: statsA
+        },
+        teamB: {
+            name: mDoc.teamB?.name || 'AWAY',
+            coach: mDoc.teamB?.coach || 'COACH',
+            color: mDoc.teamB?.color || '#1abc9c',
+            players: playersB,
+            playerState: stateB,
+            stats: statsB
+        },
+        events: sorted.reverse()
+    };
+}
+
+async function loadAndRender() {
+    const params = new URLSearchParams(window.location.search);
+    const matchCode = params.get('match');
     const raw = localStorage.getItem('matchData');
-    if (!raw) {
+    let localMd = null;
+    if (raw) {
+        try { localMd = JSON.parse(raw); } catch { localMd = null; }
+    }
+
+    if (matchCode) {
+        try {
+            const fb = window.AWIMFirebase || (window.awimFirebaseReady ? await window.awimFirebaseReady : null);
+            if (fb) {
+                const res = await fb.getMatchWithEvents(matchCode);
+                if (res && res.matchDoc) {
+                    md = buildReportMatchFromFirestore(res.matchDoc, res.events);
+                    try { localStorage.setItem('matchData', JSON.stringify(md)); } catch (e) {}
+                    render();
+                    return;
+                }
+            }
+        } catch (err) {
+            console.warn('Firestore load gagal di report.html, fallback ke localStorage:', err);
+        }
+    }
+
+    if (!localMd) {
         document.getElementById('report-root').innerHTML =
             '<div style="text-align:center;padding:80px 0;color:#e74c3c;font-size:16px;">❌ Tidak ada data pertandingan. Mulai pertandingan terlebih dahulu.</div>';
         return;
     }
-    md = JSON.parse(raw);
+    md = localMd;
     render();
 }
 
