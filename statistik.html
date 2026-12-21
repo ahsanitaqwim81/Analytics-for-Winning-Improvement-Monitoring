@@ -10,8 +10,17 @@
     </script>
     <script type="module" src="firebase-config.js" onerror="console.error('[AWIM-SYNC] Failed to load firebase-config.js module (ensure page is served over HTTP/HTTPS, not file://)'); window.__resolveAwimFirebaseReady && window.__resolveAwimFirebaseReady(null);"></script>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>AWIM — Live Stats</title>
+    <!-- PWA & Home Screen Icons (iPad / Android / Desktop) -->
+    <link rel="manifest" href="manifest.json">
+    <link rel="icon" type="image/png" href="assets/logo.png">
+    <link rel="apple-touch-icon" href="assets/logo.png">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="AWIM Stats">
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700;800&family=Barlow:wght@300;400;500;600&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
 </head>
@@ -21,7 +30,9 @@
 <header>
     <div class="nav-bar">
         <div class="nav-left">
-            <span class="nav-logo">AW<span>I</span>M</span>
+            <span class="nav-logo-pill" title="AWIM Handball Statistics">
+                <img src="assets/logo.png" alt="AWIM" class="nav-logo-img">
+            </span>
             <button class="nav-menu-btn" onclick="goBack()">&#8592; SETUP</button>
             <button class="nav-menu-btn" onclick="openUndoModal()">&#8635; UNDO</button>
             <button class="nav-menu-btn" onclick="openLiveReport()" title="Buka Report di tab baru">&#128202; REPORT</button>

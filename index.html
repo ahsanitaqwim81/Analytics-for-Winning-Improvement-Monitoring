@@ -11,8 +11,24 @@
     </script>
     <script type="module" src="firebase-config.js"></script>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>AWIM - Handball Stats</title>
+    <!-- PWA & Home Screen Icons (iPad / Android / Desktop) -->
+    <link rel="manifest" href="manifest.json">
+    <link rel="icon" type="image/png" href="assets/logo.png">
+    <link rel="apple-touch-icon" href="assets/logo.png">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="AWIM Stats">
+    <script>
+        try {
+            if (sessionStorage.getItem('awim_intro_played') === '1' || new URLSearchParams(window.location.search).get('match')) {
+                document.documentElement.classList.add('intro-already-played');
+            }
+        } catch (e) {}
+    </script>
     <link
         href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700;800&family=Barlow:wght@300;400;500;600&display=swap"
         rel="stylesheet">
@@ -80,35 +96,132 @@
             text-align: center
         }
 
-        .logo-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 16px;
-            margin-bottom: 10px
+        /* ============ FULLSCREEN VIDEO INTRO SPLASH ============ */
+        html.intro-already-played #intro-splash-overlay {
+            display: none !important;
         }
 
-        .logo-icon {
-            width: 70px;
-            height: 70px;
-            background: var(--orange);
-            border-radius: 16px;
+        #intro-splash-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 99999;
+            background: #ffffff;
             display: flex;
             align-items: center;
             justify-content: center;
-            font-family: 'Barlow Condensed', sans-serif;
-            font-size: 32px;
-            font-weight: 800;
-            color: white;
-            box-shadow: 0 8px 24px rgba(243, 156, 18, .4)
+            padding: 20px;
+            opacity: 1;
+            transition: opacity 0.5s ease;
+            cursor: pointer;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
         }
 
-        .logo-text {
-            font-family: 'Barlow Condensed', sans-serif;
-            font-size: 64px;
-            font-weight: 800;
-            color: white;
-            letter-spacing: 4px;
-            line-height: 1
+        #intro-splash-overlay.fade-out {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        #intro-splash-video {
+            max-width: min(85vw, 560px);
+            width: 100%;
+            height: auto;
+            display: block;
+            background: #ffffff;
+            mix-blend-mode: multiply;
+            filter: brightness(1.02) contrast(1.03);
+            pointer-events: none;
+        }
+
+        .intro-skip-btn {
+            position: fixed;
+            right: max(20px, env(safe-area-inset-right, 20px));
+            bottom: max(20px, env(safe-area-inset-bottom, 20px));
+            z-index: 100000;
+            background: rgba(15, 23, 42, 0.06);
+            color: #475569;
+            border: 1px solid rgba(15, 23, 42, 0.14);
+            border-radius: 999px;
+            padding: 8px 18px;
+            font-family: 'Barlow', sans-serif;
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 0.5px;
+            cursor: pointer;
+            transition: background 0.2s, color 0.2s, transform 0.15s;
+        }
+
+        .intro-skip-btn:hover {
+            background: rgba(15, 23, 42, 0.12);
+            color: #0f172a;
+        }
+
+        .intro-skip-btn:active {
+            transform: scale(0.96);
+        }
+
+        /* ============ BRAND LOGO PILLS ============ */
+        .home-top-brand {
+            position: absolute;
+            top: max(18px, env(safe-area-inset-top, 18px));
+            left: max(20px, env(safe-area-inset-left, 20px));
+            z-index: 2;
+            display: inline-flex;
+            align-items: center;
+            background: #ffffff;
+            padding: 4px 10px;
+            border-radius: 8px;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+        }
+
+        .home-top-brand img {
+            height: 28px;
+            width: auto;
+            display: block;
+            object-fit: contain;
+        }
+
+        .logo-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background: #ffffff;
+            padding: 14px 26px;
+            border-radius: 16px;
+            margin-bottom: 14px;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        }
+
+        .logo-badge-img {
+            height: 86px;
+            width: auto;
+            max-width: min(72vw, 240px);
+            display: block;
+            object-fit: contain;
+        }
+
+        .sidebar-brand-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 10px;
+        }
+
+        .sidebar-logo-pill {
+            display: inline-flex;
+            align-items: center;
+            background: #ffffff;
+            padding: 4px 10px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+        }
+
+        .sidebar-logo-pill img {
+            height: 24px;
+            width: auto;
+            display: block;
+            object-fit: contain;
         }
 
         .logo-sub {
@@ -1635,15 +1748,13 @@
                 padding: 24px 20px;
             }
 
-            .logo-text {
-                font-size: 48px;
-                letter-spacing: 2px;
+            .logo-badge {
+                padding: 10px 20px;
+                border-radius: 14px;
             }
 
-            .logo-icon {
-                width: 56px;
-                height: 56px;
-                font-size: 24px;
+            .logo-badge-img {
+                height: 68px;
             }
 
             .logo-sub {
@@ -1814,12 +1925,20 @@
 
 <body>
 
+    <!-- FULLSCREEN VIDEO INTRO SPLASH SCREEN -->
+    <div id="intro-splash-overlay" onclick="dismissIntroSplash()" aria-label="AWIM Intro Animation">
+        <video id="intro-splash-video" src="assets/intro.mp4" autoplay muted playsinline preload="auto"></video>
+        <button type="button" class="intro-skip-btn" onclick="event.stopPropagation(); dismissIntroSplash();">Lewati &rarr;</button>
+    </div>
+
     <!-- HOMEPAGE -->
     <div id="homepage-screen">
+        <div class="home-top-brand">
+            <img src="assets/logo.png" alt="AWIM Handball Statistics">
+        </div>
         <div class="home-content">
             <div class="logo-badge">
-                <div class="logo-icon">HB</div>
-                <div class="logo-text">AWIM</div>
+                <img src="assets/logo.png" alt="AWIM — Analytics for Winning Improvement Monitoring" class="logo-badge-img">
             </div>
             <div class="logo-sub">Handball Live Statistics</div>
             <div class="menu-group">
@@ -1851,7 +1970,12 @@
         <div class="setup-container">
             <div class="sidebar">
                 <div class="sidebar-header">
-                    <button class="back-btn" onclick="goHome()">&#8592; BACK</button>
+                    <div class="sidebar-brand-row">
+                        <span class="sidebar-logo-pill">
+                            <img src="assets/logo.png" alt="AWIM">
+                        </span>
+                        <button class="back-btn" style="padding:0" onclick="goHome()">&#8592; BACK</button>
+                    </div>
                     <div class="sidebar-title">SETUP MATCH</div>
                 </div>
                 <div class="sidebar-steps">
@@ -3379,6 +3503,64 @@
                 submitJoinMatch();
             }
         });
+
+        // ============================================================
+        // FULLSCREEN VIDEO INTRO SPLASH CONTROLLER (ONCE PER SESSION)
+        // ============================================================
+        let introDismissed = false;
+        let introFallbackTimer = null;
+
+        function dismissIntroSplash() {
+            if (introDismissed) return;
+            introDismissed = true;
+            if (introFallbackTimer) {
+                clearTimeout(introFallbackTimer);
+                introFallbackTimer = null;
+            }
+            try { sessionStorage.setItem('awim_intro_played', '1'); } catch (e) {}
+            const overlay = document.getElementById('intro-splash-overlay');
+            const vid = document.getElementById('intro-splash-video');
+            if (vid) {
+                try { vid.pause(); } catch (e) {}
+            }
+            if (!overlay) return;
+            overlay.classList.add('fade-out');
+            setTimeout(() => {
+                if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+            }, 520);
+        }
+
+        (function initIntroSplash() {
+            const overlay = document.getElementById('intro-splash-overlay');
+            const vid = document.getElementById('intro-splash-video');
+            if (!overlay || !vid) return;
+
+            let alreadyPlayed = false;
+            try { alreadyPlayed = sessionStorage.getItem('awim_intro_played') === '1'; } catch (e) {}
+            const hasJoinParam = Boolean(new URLSearchParams(window.location.search).get('match'));
+
+            if (alreadyPlayed || hasJoinParam) {
+                if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+                return;
+            }
+
+            try { sessionStorage.setItem('awim_intro_played', '1'); } catch (e) {}
+
+            vid.muted = true;
+            vid.playsInline = true;
+            vid.addEventListener('ended', dismissIntroSplash, { once: true });
+            vid.addEventListener('error', dismissIntroSplash, { once: true });
+
+            // 5.5s safety fallback if autoplay is blocked or video stalls
+            introFallbackTimer = setTimeout(dismissIntroSplash, 5500);
+
+            const playPromise = vid.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(() => {
+                    // Autoplay blocked by browser policy; safety fallback timer will cleanly dismiss
+                });
+            }
+        })();
 
         // Auto-redirect if opened with ?match=AWIM-XXXX
         (function checkUrlJoinParam() {

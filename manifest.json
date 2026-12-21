@@ -1,0 +1,19 @@
+{
+  "name": "AWIM Handball Statistics",
+  "short_name": "AWIM Stats",
+  "description": "AWIM Handball Live Match Statistics & Multi-Device Real-Time Tracker",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "assets/logo.png",
+      "sizes": "192x192 512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
