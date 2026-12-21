@@ -2,543 +2,393 @@
 <html lang="id">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AWIM HANDBALL STATS - Tactical Live &amp; Video Tracker</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>AWIM HANDBALL STATS — Tactical 3D Replay Studio</title>
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=Barlow:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="tactical-tracker.css">
-    <!-- Client-Side AI Detection: ONNX Runtime Web (YOLOv8n/YOLO11n) + TensorFlow.js COCO-SSD Fallback -->
-    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.all.min.js" defer></script>
-    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js" defer></script>
-    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js" defer></script>
+    <!-- Three.js + OrbitControls (UMD CDN — works on both HTTP and local file:// with zero backend) -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js" defer></script>
 </head>
 <body>
 
-<!-- TOP HEADER NAVBAR -->
-<header class="tt-navbar">
-    <div class="tt-nav-left">
-        <a href="index.html" class="tt-home-link" title="Kembali ke Beranda AWIM">
-            <div class="tt-logo-icon">HB</div>
+<!-- ============================================================
+     TOP BROADCAST HEADER BAR
+     ============================================================ -->
+<header class="studio-topbar">
+    <div class="topbar-left">
+        <a href="statistik.html" class="tb-back-btn" title="Kembali ke Statistik / Roster">← Stats</a>
+        <a href="index.html" class="tb-logo-link" title="Beranda AWIM">
+            <div class="tb-logo-badge">HB</div>
         </a>
-        <div class="tt-brand">
-            <div class="tt-brand-title">AWIM <span>HANDBALL STATS</span></div>
-            <div class="tt-brand-sub">Tactical Live &amp; Video Tracker (Vertical Full Court)</div>
-        </div>
-        <div class="tt-nav-links">
-            <a href="statistik.html" class="tt-nav-pill" title="Buka Live Stats">📊 Stats</a>
-            <button type="button" class="tt-nav-pill" id="btn-open-setup" onclick="openMatchSetupModal()">⚙️ Match / Roster</button>
+        <div class="tb-brand">
+            <div class="tb-brand-title">AWIM <span>TACTICAL 3D REPLAY STUDIO</span></div>
+            <div class="tb-brand-sub" id="clip-meta-subtitle">YOLOv8-Pose Synced 3D &amp; 2D Handball Analyzer</div>
         </div>
     </div>
 
-    <div class="tt-nav-center">
-        <div class="tt-match-badge" id="nav-match-badge" onclick="openMatchSetupModal()" title="Klik untuk ubah/pilih pertandingan">
-            <span id="nav-match-title">Pertandingan</span>
-            <span class="tt-sep">|</span>
-            <span id="nav-team-a-name" class="tt-team-a-txt">Tim A</span>
-            <span class="tt-vs">vs</span>
-            <span id="nav-team-b-name" class="tt-team-b-txt">Tim B</span>
+    <div class="topbar-center">
+        <div class="tb-match-editor" title="Edit nama tim & warna jersey secara langsung">
+            <input type="color" id="input-color-a" class="tb-color-dot" value="#14b8a6" title="Warna Jersey Tim A">
+            <input type="text" id="input-team-a" class="tb-team-input team-a" value="Tim A" maxlength="20" aria-label="Nama Tim A">
+            <span class="tb-vs">VS</span>
+            <input type="text" id="input-team-b" class="tb-team-input team-b" value="Tim B" maxlength="20" aria-label="Nama Tim B">
+            <input type="color" id="input-color-b" class="tb-color-dot" value="#f59e0b" title="Warna Jersey Tim B">
         </div>
-        <div class="tt-score-pill">
-            <span id="nav-score-a" class="tt-score-num">0</span>
-            <span class="tt-score-dash">-</span>
-            <span id="nav-score-b" class="tt-score-num">0</span>
-        </div>
-        <div class="tt-clock-pill" id="nav-clock-pill">
-            <span id="nav-period">BABAK 1</span>
-            <span class="tt-sep">|</span>
-            <span id="nav-timer" class="tt-mono">00:00</span>
-        </div>
+        <button type="button" class="tb-pill-btn" id="btn-toggle-roster" onclick="toggleRosterDrawer()" title="Ubah nama & nomor punggung pemain">
+            👥 Roster
+        </button>
     </div>
 
-    <div class="tt-nav-right">
-        <div class="tt-mode-group" role="group" aria-label="Tracking Mode">
-            <button type="button" class="tt-mode-btn active" id="btn-mode-live" onclick="setTrackerMode('live')">● LIVE TRACKING</button>
-            <button type="button" class="tt-mode-btn" id="btn-mode-video" onclick="triggerVideoImport()">📁 IMPORT VIDEO (.MP4)</button>
-        </div>
-        <div class="tt-camera-badge">CAMERA: VERTICAL FULL COURT</div>
-        <button type="button" class="tt-save-btn" onclick="saveTrackerState()">💾 Simpan Tracker</button>
+    <div class="topbar-right">
+        <button type="button" class="tb-import-btn" onclick="triggerVideoImport()" title="Import rekaman video asli (.MP4 / .WEBM)">
+            📁 Import Video (.MP4)
+        </button>
+        <button type="button" class="tb-import-btn json-btn" onclick="triggerJsonImport()" title="Import file awim_tracking.json dari Google Colab YOLOv8-Pose">
+            📊 Import Tracking (.JSON)
+        </button>
+        <button type="button" class="tb-import-btn demo-btn" id="btn-load-demo" onclick="loadDemoSimulation()" title="Muat simulasi serangan 7v7 12 detik (300 frame) untuk uji langsung">
+            🎬 Muat Demo 3D
+        </button>
     </div>
 </header>
 
-<!-- HIDDEN VIDEO & ONNX MODEL INPUTS -->
-<input type="file" id="video-file-input" accept="video/mp4,video/webm,video/quicktime,video/*" style="display:none" onchange="handleVideoFileSelect(event)">
-<input type="file" id="onnx-model-input" accept=".onnx" style="display:none" onchange="handleLocalOnnxSelect(event)">
+<!-- HIDDEN FILE INPUTS -->
+<input type="file" id="video-file-input" accept="video/mp4,video/webm,video/quicktime,video/*" style="display:none">
+<input type="file" id="json-file-input" accept=".json,application/json" style="display:none">
 
-<!-- MAIN 3-COLUMN DASHBOARD -->
-<main class="tt-main-grid">
-
-    <!-- 1. LEFT COLUMN: WIDE VIDEO / LIVE FEED (~48%) -->
-    <section class="tt-card tt-col-video">
-        <div class="tt-card-header">
-            <div class="tt-card-title">📹 VIDEO REKAMAN / LIVE FEED</div>
-            <div class="tt-card-actions">
-                <span class="tt-ai-status" id="ai-track-status" title="Status AI Engine (YOLO ONNX / COCO-SSD WebGL)">AI: Siap</span>
-                <button type="button" class="tt-btn-sm tt-ai-toggle" id="btn-autotrack" onclick="toggleAutoTrack()" title="Aktifkan/Matikan Pelacakan Foot-Ring Otomatis (15–20 FPS YOLO ONNX / COCO-SSD)">🤖 Auto-Track: OFF</button>
-                <button type="button" class="tt-btn-sm tt-onnx-btn" id="btn-load-onnx" onclick="triggerOnnxModelPicker()" title="Opsional: Pilih file model yolov8n.onnx / yolo11n.onnx lokal">🧠 .ONNX</button>
-                <button type="button" class="tt-btn-sm tt-live-court-toggle" id="btn-live-court" onclick="toggleLiveCourtTracking()" title="Detect-Once & Camera-Motion Lock: Deteksi batas lapangan otomatis & kunci saat kamera statis">🟢 Live AI Lapangan: OFF</button>
-                <button type="button" class="tt-btn-sm" id="btn-calibrate" onclick="toggleCalibrationMode()" title="Klik 4 sudut lapangan pada video untuk kalibrasi manual (override)">📐 Kalibrasi (4 Titik)</button>
-                <span class="tt-mode-indicator live" id="feed-mode-indicator">● LIVE MODE</span>
-                <button type="button" class="tt-btn-sm" onclick="triggerVideoImport()">📁 Import Video</button>
-            </div>
-        </div>
-
-        <div class="tt-video-stage" id="video-stage">
-            <!-- Live Mode Overlay Stage -->
-            <div class="tt-live-stage" id="live-stage">
-                <div class="tt-live-pulse-row">
-                    <span class="tt-rec-dot" id="live-rec-dot"></span>
-                    <span class="tt-live-status-text" id="live-status-text">LIVE TRACKING SIAP</span>
-                </div>
-                <div class="tt-live-big-clock" id="live-big-clock">00:00</div>
-                <div class="tt-live-clock-controls">
-                    <button type="button" class="tt-ctrl-btn primary" id="btn-live-toggle" onclick="toggleLiveClock()">▶ Mulai Timer</button>
-                    <button type="button" class="tt-ctrl-btn" onclick="adjustLiveClock(-10)">-10s</button>
-                    <button type="button" class="tt-ctrl-btn" onclick="adjustLiveClock(10)">+10s</button>
-                    <button type="button" class="tt-ctrl-btn" onclick="nextPeriod()">Babak Berikutnya →</button>
-                    <button type="button" class="tt-ctrl-btn danger" onclick="resetLiveClock()">Reset</button>
-                </div>
-                <div class="tt-live-hint">
-                    Pilih pemain di Roster kanan atau seret token di Peta Taktis, lalu klik tombol aksi cepat di bawah untuk mencatat kejadian secara real-time.
-                </div>
-            </div>
-
-            <!-- Video Player Mode Stage -->
-            <div class="tt-player-wrap" id="video-player-wrap" style="display:none;">
-                <video id="tactical-video" preload="metadata" playsinline></video>
-                <!-- AI Foot-Ring + Stick Pointer & 4-Point Homography Canvas Layer -->
-                <canvas id="ai-overlay-canvas" class="tt-ai-canvas"></canvas>
-                <div id="ai-tracks-layer" class="tt-ai-tracks-layer" aria-hidden="true"></div>
-                <!-- Optional Visual Marker Overlay on Video (OFF by default so clicks never drop stray numbers) -->
-                <div class="tt-video-overlay hidden-markers" id="video-marker-overlay" onclick="handleVideoOverlayClick(event)"></div>
-                <div class="tt-calibration-banner" id="calibration-banner" style="display:none;">
-                    <select id="calibration-scope-select" class="tt-calib-select" onchange="setCalibrationScope(this.value)" title="Area lapangan yang terlihat di video">
-                        <option value="half_top">Setengah Lapangan (Gawang Atas)</option>
-                        <option value="half_bottom">Setengah Lapangan (Gawang Bawah)</option>
-                        <option value="full">Full Court</option>
-                    </select>
-                    <span id="calibration-step-text">1/4: Sudut Atas Garis Gawang (Far Goal Corner)</span>
-                    <button type="button" class="tt-btn-xxs" onclick="resetCalibration()">↺ Reset</button>
-                    <button type="button" class="tt-btn-xxs" onclick="toggleCalibrationMode()">Selesai</button>
-                </div>
-                <div class="tt-video-overlay-toolbar">
-                    <button type="button" class="tt-overlay-toggle" id="btn-toggle-video-markers" onclick="toggleVideoMarkers()" title="Tampilkan/Sembunyikan Marker Visual Manual di Video">
-                        📍 Marker Visual: <span id="video-marker-status">OFF</span>
-                    </button>
-                    <button type="button" class="tt-overlay-toggle" onclick="clearVideoMarkers()" title="Hapus marker visual sementara">🗑️ Bersihkan Marker</button>
-                </div>
-            </div>
-        </div>
-
-        <!-- Video Playback Controls (visible in Video mode, disabled/compact in Live mode) -->
-        <div class="tt-video-controls" id="video-controls-bar">
-            <div class="tt-scrubber-row">
-                <span class="tt-time-lbl tt-mono" id="video-current-time">00:00</span>
-                <div class="tt-scrubber-wrap">
-                    <input type="range" id="video-scrubber" min="0" max="100" step="0.1" value="0" oninput="seekVideoFromScrubber(this.value)">
-                    <div class="tt-keyframe-ticks" id="keyframe-ticks"></div>
-                </div>
-                <span class="tt-time-lbl tt-mono" id="video-duration-time">00:00</span>
-            </div>
-            <div class="tt-transport-row">
-                <div class="tt-transport-left">
-                    <button type="button" class="tt-tbtn" onclick="seekRelative(-5)" title="Mundur 5 detik">⏪ 5s</button>
-                    <button type="button" class="tt-tbtn play" id="btn-video-play" onclick="toggleVideoPlay()">▶ Play</button>
-                    <button type="button" class="tt-tbtn" onclick="seekRelative(5)" title="Maju 5 detik">5s ⏩</button>
-                </div>
-                <div class="tt-transport-center">
-                    <span class="tt-speed-lbl">Speed:</span>
-                    <button type="button" class="tt-speed-btn" data-speed="0.5" onclick="setPlaybackSpeed(0.5)">0.5x</button>
-                    <button type="button" class="tt-speed-btn" data-speed="0.75" onclick="setPlaybackSpeed(0.75)">0.75x</button>
-                    <button type="button" class="tt-speed-btn active" data-speed="1" onclick="setPlaybackSpeed(1)">1x</button>
-                    <button type="button" class="tt-speed-btn" data-speed="1.25" onclick="setPlaybackSpeed(1.25)">1.25x</button>
-                    <button type="button" class="tt-speed-btn" data-speed="1.5" onclick="setPlaybackSpeed(1.5)">1.5x</button>
-                </div>
-                <div class="tt-transport-right">
-                    <button type="button" class="tt-tbtn" id="btn-mute" onclick="toggleMute()" title="Mute/Unmute">🔊</button>
-                    <input type="range" id="video-volume" min="0" max="1" step="0.05" value="1" oninput="setVideoVolume(this.value)" title="Volume">
-                    <button type="button" class="tt-tbtn" onclick="toggleVideoFullscreen()" title="Fullscreen">⛶</button>
-                </div>
-            </div>
-        </div>
-
-        <!-- Quick-Tag Action Buttons -->
-        <div class="tt-quicktag-bar">
-            <div class="tt-selected-player-banner" id="selected-player-banner">
-                <span>Pemain Aktif:</span>
-                <strong id="active-player-label">Belum dipilih (klik roster / token lapangan)</strong>
-            </div>
-            <div class="tt-quicktag-buttons">
-                <button type="button" class="tt-tag-btn goal" onclick="openQuickTagModal('GOAL')">⚽ GOL</button>
-                <button type="button" class="tt-tag-btn miss" onclick="openQuickTagModal('MISS')">❌ MISS</button>
-                <button type="button" class="tt-tag-btn foul" onclick="openQuickTagModal('FOUL')">⚠️ FOUL</button>
-                <button type="button" class="tt-tag-btn line" onclick="logQuickLineViolation()">🚫 LINE</button>
-                <button type="button" class="tt-tag-btn sub" onclick="openSubModal()">🔄 SUB</button>
-                <button type="button" class="tt-tag-btn playtag" onclick="openSetPlayModal()" title="Catat pola serangan / set-play">📋 SET-PLAY</button>
-            </div>
-        </div>
-    </section>
-
-    <!-- 2. CENTER COLUMN: VERTICAL FULL COURT TACTICAL MAP (~26%) -->
-    <section class="tt-card tt-col-court">
-        <div class="tt-card-header">
-            <div class="tt-card-title">🤾 PETA TAKTIS (FULL COURT - VERTIKAL)</div>
-            <button type="button" class="tt-btn-xs tt-flip-goal-btn" id="btn-flip-goal" onclick="flipCourtGoalOrientation()" title="Balik pemetaan gawang kiri video ke Gawang Atas atau Gawang Bawah (misal saat ganti babak)">🔄 Balik Arah Gawang</button>
-        </div>
-
-        <div class="tt-court-toolbar">
-            <button type="button" class="tt-btn-xs active" id="btn-autofollow" onclick="toggleAutoFollow()" title="Sinkronkan posisi token lapangan secara otomatis dengan AI Tracking">🎯 Auto-Follow: ON</button>
-            <button type="button" class="tt-btn-xs active" id="btn-toggle-paths" onclick="toggleMovementPaths()" title="Tampilkan jalur pergerakan / operan">〰️ Jalur</button>
-            <button type="button" class="tt-btn-xs" id="btn-draw-pass" onclick="togglePassDrawMode()" title="Klik 2 titik atau pemain untuk menggambar arah operan/lari">✏️ Gambar Arah</button>
-            <button type="button" class="tt-btn-xs accent" onclick="captureKeyframe()" title="Simpan posisi token sebagai keyframe di timestamp ini">📌 Keyframe (<span id="keyframe-count">0</span>)</button>
-            <button type="button" class="tt-btn-xs" onclick="resetCourtFormation()" title="Kembalikan formasi standar">↺ Formasi</button>
-        </div>
-        <div class="tt-phase-bar" id="tactical-phase-bar" title="Indikator otomatis fase serangan vs bertahan berdasarkan formasi 6m–9m">
-            <span class="tt-phase-dot" id="tactical-phase-dot"></span>
-            <span id="tactical-phase-text">Fase: Menunggu pelacakan aktif</span>
-        </div>
-
-        <div class="tt-court-wrap" id="court-wrap">
-            <!-- Vertical Full-Court SVG (20m x 40m proportion -> 300 x 560) -->
-            <svg id="handball-court-svg" viewBox="0 0 300 560" xmlns="http://www.w3.org/2000/svg">
-                <defs>
-                    <pattern id="court-grid" width="20" height="20" patternUnits="userSpaceOnUse">
-                        <path d="M 20 0 L 0 0 0 20" fill="none" stroke="rgba(255,255,255,0.04)" stroke-width="0.7"/>
-                    </pattern>
-                    <marker id="arrow-teal" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-                        <path d="M0,0 L6,3 L0,6 Z" fill="#14B8A6"/>
-                    </marker>
-                    <marker id="arrow-amber" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-                        <path d="M0,0 L6,3 L0,6 Z" fill="#F59E0B"/>
-                    </marker>
-                </defs>
-
-                <!-- Court Surface -->
-                <rect x="10" y="10" width="280" height="540" rx="4" fill="#0F2942" stroke="#38BDF8" stroke-width="2"/>
-                <rect x="10" y="10" width="280" height="540" fill="url(#court-grid)"/>
-
-                <!-- TOP GOAL AREA (Team B defends top / Team A attacks top) -->
-                <!-- 6m Goal Area Crease (Top) -->
-                <path d="M 55 10 A 84 84 0 0 0 129 94 L 171 94 A 84 84 0 0 0 245 10 Z" fill="rgba(245, 158, 11, 0.14)" stroke="#E2E8F0" stroke-width="1.8"/>
-                <!-- 9m Free Throw Dashed Line (Top) -->
-                <path d="M 22 10 A 126 126 0 0 0 129 136 L 171 136 A 126 126 0 0 0 278 10" fill="none" stroke="rgba(226,232,240,0.65)" stroke-width="1.4" stroke-dasharray="6,5"/>
-                <!-- 7m Penalty Mark (Top) -->
-                <line x1="143" y1="108" x2="157" y2="108" stroke="#E2E8F0" stroke-width="2"/>
-                <!-- 4m GK Restraining Line (Top) -->
-                <line x1="146" y1="66" x2="154" y2="66" stroke="#E2E8F0" stroke-width="1.5"/>
-                <!-- Top Goal -->
-                <rect x="129" y="2" width="42" height="8" fill="rgba(255,255,255,0.18)" stroke="#F8FAFC" stroke-width="2"/>
-
-                <!-- CENTER LINE & CENTER CIRCLE -->
-                <line x1="10" y1="280" x2="290" y2="280" stroke="#E2E8F0" stroke-width="1.8"/>
-                <circle cx="150" cy="280" r="24" fill="none" stroke="rgba(226,232,240,0.55)" stroke-width="1.4"/>
-                <circle cx="150" cy="280" r="3" fill="#E2E8F0"/>
-
-                <!-- BOTTOM GOAL AREA (Team A defends bottom / Team B attacks bottom) -->
-                <!-- 6m Goal Area Crease (Bottom) -->
-                <path d="M 55 550 A 84 84 0 0 1 129 466 L 171 466 A 84 84 0 0 1 245 550 Z" fill="rgba(20, 184, 166, 0.14)" stroke="#E2E8F0" stroke-width="1.8"/>
-                <!-- 9m Free Throw Dashed Line (Bottom) -->
-                <path d="M 22 550 A 126 126 0 0 1 129 424 L 171 424 A 126 126 0 0 1 278 550" fill="none" stroke="rgba(226,232,240,0.65)" stroke-width="1.4" stroke-dasharray="6,5"/>
-                <!-- 7m Penalty Mark (Bottom) -->
-                <line x1="143" y1="452" x2="157" y2="452" stroke="#E2E8F0" stroke-width="2"/>
-                <!-- 4m GK Restraining Line (Bottom) -->
-                <line x1="146" y1="494" x2="154" y2="494" stroke="#E2E8F0" stroke-width="1.5"/>
-                <!-- Bottom Goal -->
-                <rect x="129" y="550" width="42" height="8" fill="rgba(255,255,255,0.18)" stroke="#F8FAFC" stroke-width="2"/>
-
-                <!-- Court Zone Labels -->
-                <text x="18" y="24" fill="rgba(245,158,11,0.7)" font-size="8" font-family="Barlow Condensed" font-weight="700" id="court-label-top">GAWANG TIM B</text>
-                <text x="18" y="542" fill="rgba(20,184,166,0.7)" font-size="8" font-family="Barlow Condensed" font-weight="700" id="court-label-bottom">GAWANG TIM A</text>
-
-                <!-- Dynamic Layer: Movement & Pass Paths -->
-                <g id="court-paths-layer"></g>
-                <!-- Dynamic Layer: 14 Player Tokens -->
-                <g id="court-tokens-layer"></g>
-            </svg>
-        </div>
-
-        <!-- Off-Camera / Out-of-Frame Tray -->
-        <div class="tt-offframe-tray" id="offframe-tray">
-            <div class="tt-offframe-header">
-                <span>📷 Off-Camera / Out of Frame / Buram</span>
-                <button type="button" class="tt-btn-xxs" onclick="toggleSelectedOffFrame()" title="Tandai pemain terpilih sebagai Off-Camera atau kembalikan ke lapangan">± Tandai Pemain Terpilih</button>
-            </div>
-            <div class="tt-offframe-list" id="offframe-list">
-                <span class="tt-offframe-empty">Semua pemain terlihat di frame. Klik "± Tandai" atau seret ke sini jika pemain di luar kamera.</span>
-            </div>
-        </div>
-    </section>
-
-    <!-- 3. RIGHT COLUMN: COMPACT 2-TEAM ROSTERS (~26%) -->
-    <section class="tt-card tt-col-rosters">
-        <div class="tt-card-header">
-            <div class="tt-card-title">👥 ROSTER PEMAIN (14 vs 14)</div>
-            <button type="button" class="tt-btn-xs" onclick="openMatchSetupModal()">✏️ Edit</button>
-        </div>
-
-        <div class="tt-rosters-stack">
-            <!-- Team A Sub-card -->
-            <div class="tt-team-card" id="roster-card-A">
-                <div class="tt-team-card-hdr team-a">
-                    <div class="tt-team-hdr-left">
-                        <span class="tt-team-dot" id="dot-team-a"></span>
-                        <span class="tt-team-title" id="roster-title-A">Tim A</span>
-                    </div>
-                    <span class="tt-court-count" id="court-count-A">7 Court / 7 Bench</span>
-                </div>
-                <div class="tt-roster-group-lbl">DI LAPANGAN (COURT - 7)</div>
-                <div class="tt-roster-grid" id="roster-court-A"></div>
-                <div class="tt-roster-group-lbl">CADANGAN (BENCH)</div>
-                <div class="tt-roster-grid bench" id="roster-bench-A"></div>
-            </div>
-
-            <!-- Team B Sub-card -->
-            <div class="tt-team-card" id="roster-card-B">
-                <div class="tt-team-card-hdr team-b">
-                    <div class="tt-team-hdr-left">
-                        <span class="tt-team-dot" id="dot-team-b"></span>
-                        <span class="tt-team-title" id="roster-title-B">Tim B</span>
-                    </div>
-                    <span class="tt-court-count" id="court-count-B">7 Court / 7 Bench</span>
-                </div>
-                <div class="tt-roster-group-lbl">DI LAPANGAN (COURT - 7)</div>
-                <div class="tt-roster-grid" id="roster-court-B"></div>
-                <div class="tt-roster-group-lbl">CADANGAN (BENCH)</div>
-                <div class="tt-roster-grid bench" id="roster-bench-B"></div>
-            </div>
-        </div>
-
-        <!-- Compact Last-Substitution Status Line -->
-        <div class="tt-last-sub-bar" id="last-sub-status">
-            🔄 Substitusi Terakhir: Belum ada pergantian pemain
-        </div>
-    </section>
-
-</main>
-
-<!-- BOTTOM EVENT TIMELINE BAR (Full Width) -->
-<footer class="tt-timeline-bar">
-    <div class="tt-timeline-hdr">
-        <span class="tt-timeline-title">⏱️ EVENT TIMELINE</span>
-        <span class="tt-timeline-count" id="timeline-count">0 kejadian</span>
-        <div class="tt-timeline-filters">
-            <button type="button" class="tt-filter-chip active" data-filter="ALL" onclick="setTimelineFilter('ALL')">Semua</button>
-            <button type="button" class="tt-filter-chip" data-filter="GOAL" onclick="setTimelineFilter('GOAL')">⚽ Gol</button>
-            <button type="button" class="tt-filter-chip" data-filter="MISS" onclick="setTimelineFilter('MISS')">❌ Miss</button>
-            <button type="button" class="tt-filter-chip" data-filter="FOUL" onclick="setTimelineFilter('FOUL')">⚠️ Foul</button>
-            <button type="button" class="tt-filter-chip" data-filter="LINE" onclick="setTimelineFilter('LINE')">🚫 Line</button>
-            <button type="button" class="tt-filter-chip" data-filter="SUB" onclick="setTimelineFilter('SUB')">🔄 Sub</button>
-            <button type="button" class="tt-filter-chip" onclick="clearEventTimeline()" title="Bersihkan semua kejadian di timeline">🗑️ Bersihkan</button>
-        </div>
+<!-- ============================================================
+     5-TAB NAVIGATION STRIP
+     ============================================================ -->
+<nav class="studio-tabbar" role="tablist" aria-label="Tactical Studio Views">
+    <div class="tabbar-tabs">
+        <button type="button" class="studio-tab active" data-tab="replay3d" role="tab" aria-selected="true" onclick="switchStudioTab('replay3d')">
+            <span class="tab-ico">🏟️</span> Replay 3D
+        </button>
+        <button type="button" class="studio-tab" data-tab="video" role="tab" aria-selected="false" onclick="switchStudioTab('video')">
+            <span class="tab-ico">🎬</span> Video
+        </button>
+        <button type="button" class="studio-tab" data-tab="lapangan" role="tab" aria-selected="false" onclick="switchStudioTab('lapangan')">
+            <span class="tab-ico">📐</span> Lapangan
+        </button>
+        <button type="button" class="studio-tab" data-tab="aducepat" role="tab" aria-selected="false" onclick="switchStudioTab('aducepat')">
+            <span class="tab-ico">⚡</span> Adu Cepat
+        </button>
+        <button type="button" class="studio-tab" data-tab="analisis" role="tab" aria-selected="false" onclick="switchStudioTab('analisis')">
+            <span class="tab-ico">🧠</span> Analisis
+        </button>
     </div>
-    <div class="tt-timeline-scroll" id="timeline-scroll">
-        <div class="tt-timeline-empty">Belum ada kejadian tercatat. Klik tombol aksi cepat (GOL / MISS / FOUL / LINE / SUB) untuk mulai mencatat.</div>
+
+    <div class="tabbar-status">
+        <span class="status-chip" id="status-json-chip">JSON: Belum dimuat</span>
+        <span class="status-chip" id="status-video-chip">Video: Belum dimuat</span>
+        <span class="status-chip live-chip" id="status-selected-chip" style="display:none;">Pemain: -</span>
+    </div>
+</nav>
+
+<!-- ============================================================
+     MAIN STUDIO WORKSPACE + SLIDE-OVER ROSTER SIDEBAR
+     ============================================================ -->
+<div class="studio-body">
+    <main class="studio-stage">
+
+        <!-- ====================================================
+             TAB 1: REPLAY 3D (THREE.JS INTERACTIVE COURT)
+             ==================================================== -->
+        <section class="tab-panel active" id="panel-replay3d" role="tabpanel">
+            <div class="viewport-3d-shell" id="viewport-3d-shell">
+                <div id="three-container" class="three-container"></div>
+
+                <!-- Top-Left Camera Preset Controls -->
+                <div class="overlay-hud hud-top-left">
+                    <div class="hud-group-label">KAMERA 3D</div>
+                    <div class="cam-preset-row">
+                        <button type="button" class="cam-btn active" data-cam="auto" onclick="setCameraPreset('auto')">🎯 Otomatis</button>
+                        <button type="button" class="cam-btn" data-cam="tribun" onclick="setCameraPreset('tribun')">🏟️ Tribun</button>
+                        <button type="button" class="cam-btn" data-cam="goal" onclick="setCameraPreset('goal')">🥅 Belakang Gawang</button>
+                        <button type="button" class="cam-btn" data-cam="top" onclick="setCameraPreset('top')">🛰️ Atas</button>
+                    </div>
+                </div>
+
+                <!-- Top-Right 3D Layer Toggles & Quick Telemetry -->
+                <div class="overlay-hud hud-top-right">
+                    <button type="button" class="hud-toggle active" id="btn-3d-trails" onclick="toggle3DOption('trails')">〰️ Jalur</button>
+                    <button type="button" class="hud-toggle active" id="btn-3d-labels" onclick="toggle3DOption('labels')">🏷️ Nomor</button>
+                    <button type="button" class="hud-toggle active" id="btn-3d-pip" onclick="togglePiP()">📺 PiP Video</button>
+                    <div class="hud-live-badge" id="hud-3d-readout">
+                        <span>40m × 20m</span>
+                        <span class="hud-sep">|</span>
+                        <span id="hud-3d-active-count">0 Pemain</span>
+                    </div>
+                </div>
+
+                <!-- Empty State Prompt (Hidden once JSON or Demo loaded) -->
+                <div class="empty-state-overlay" id="empty-state-3d">
+                    <div class="empty-card">
+                        <div class="empty-icon">🏟️</div>
+                        <h2>AWIM Tactical 3D Replay Studio</h2>
+                        <p>Import <strong>awim_tracking.json</strong> (dari Google Colab YOLOv8-Pose) bersama klip video <strong>.MP4</strong> asli, atau jalankan simulasi serangan 7v7 untuk mencoba studio 3D &amp; 2D secara instan.</p>
+                        <div class="empty-actions">
+                            <button type="button" class="btn-primary" onclick="loadDemoSimulation()">🎬 Muat Demo 3D (12 Detik 7v7)</button>
+                            <button type="button" class="btn-secondary" onclick="triggerJsonImport()">📊 Import awim_tracking.json</button>
+                            <button type="button" class="btn-secondary" onclick="triggerVideoImport()">📁 Import Video (.MP4)</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Bottom-Left Picture-in-Picture (PiP) Synced Video -->
+                <div class="pip-window size-m" id="pip-window">
+                    <div class="pip-header">
+                        <span class="pip-title">📺 Synced Video (PiP)</span>
+                        <div class="pip-actions">
+                            <button type="button" class="pip-mini-btn" onclick="cyclePiPSize()" title="Ubah ukuran PiP (S/M/L)">⤢</button>
+                            <button type="button" class="pip-mini-btn" onclick="togglePiP(false)" title="Sembunyikan PiP">✕</button>
+                        </div>
+                    </div>
+                    <div class="pip-video-box" id="pip-video-box">
+                        <video id="pip-video" muted playsinline preload="auto"></video>
+                        <div class="pip-placeholder" id="pip-placeholder">
+                            <span>Belum ada klip .MP4</span>
+                            <button type="button" class="pip-upload-link" onclick="triggerVideoImport()">+ Pilih Video</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Bottom-Right Interaction Hint -->
+                <div class="overlay-hud hud-bottom-right">
+                    <span class="hud-hint">🖱️ Drag: Orbit • Scroll/Pinch: Zoom • Klik Kanan: Geser</span>
+                </div>
+            </div>
+        </section>
+
+        <!-- ====================================================
+             TAB 2: VIDEO (SYNCED OVERLAY PLAYER)
+             ==================================================== -->
+        <section class="tab-panel" id="panel-video" role="tabpanel">
+            <div class="panel-toolbar">
+                <div class="toolbar-left">
+                    <span class="toolbar-title">🎬 SYNCED VIDEO OVERLAY PLAYER</span>
+                    <button type="button" class="tb-mini-btn" onclick="triggerVideoImport()">📁 Ganti Video (.MP4)</button>
+                </div>
+                <div class="toolbar-controls">
+                    <label class="switch-pill"><input type="checkbox" id="vid-opt-trails" checked onchange="syncVideoOverlayOptions()"><span>〰️ Jalur Gerak</span></label>
+                    <label class="switch-pill"><input type="checkbox" id="vid-opt-speed" checked onchange="syncVideoOverlayOptions()"><span>⚡ Label km/jam</span></label>
+                    <label class="switch-pill"><input type="checkbox" id="vid-opt-team-a" checked onchange="syncVideoOverlayOptions()"><span id="lbl-filter-a">Tim A</span></label>
+                    <label class="switch-pill"><input type="checkbox" id="vid-opt-team-b" checked onchange="syncVideoOverlayOptions()"><span id="lbl-filter-b">Tim B</span></label>
+                </div>
+            </div>
+
+            <div class="video-stage-wrap" id="video-stage-wrap">
+                <video id="main-video" playsinline preload="auto"></video>
+                <canvas id="video-overlay-canvas" class="video-overlay-canvas"></canvas>
+                <div class="video-empty-banner" id="video-empty-banner">
+                    <div class="video-empty-inner">
+                        <span>📹 Video asli (.MP4) belum dimuat — Overlay pelacakan tetap aktif pada proyeksi kamera</span>
+                        <button type="button" class="btn-primary-sm" onclick="triggerVideoImport()">📁 Import Video (.MP4)</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ====================================================
+             TAB 3: LAPANGAN (PRECISION 2D TACTICAL MAP)
+             ==================================================== -->
+        <section class="tab-panel" id="panel-lapangan" role="tabpanel">
+            <div class="panel-toolbar">
+                <div class="toolbar-left">
+                    <span class="toolbar-title">📐 PETA TAKTIS PRESISI 2D (40m × 20m)</span>
+                    <div class="segmented-group">
+                        <button type="button" class="seg-btn active" id="btn-2d-horiz" onclick="set2DOrientation('horizontal')">Horizontal</button>
+                        <button type="button" class="seg-btn" id="btn-2d-vert" onclick="set2DOrientation('vertical')">Vertikal</button>
+                    </div>
+                    <div class="segmented-group">
+                        <button type="button" class="seg-btn active" id="btn-2d-full" onclick="set2DScope('full')">Full Court</button>
+                        <button type="button" class="seg-btn" id="btn-2d-half" onclick="set2DScope('half')">Half Court</button>
+                    </div>
+                </div>
+                <div class="toolbar-controls">
+                    <div class="distance-pill" id="map2d-distance-readout">
+                        📏 Klik pemain untuk ukur jarak ke bek terdekat
+                    </div>
+                    <button type="button" class="tb-mini-btn" id="btn-draw-arrow" onclick="setDrawTool('arrow')">↗️ Panah Taktik</button>
+                    <button type="button" class="tb-mini-btn" id="btn-draw-free" onclick="setDrawTool('line')">✏️ Garis Bebas</button>
+                    <button type="button" class="tb-mini-btn danger" onclick="clearCoachDrawings()">🗑️ Hapus Coretan</button>
+                </div>
+            </div>
+
+            <div class="court2d-stage" id="court2d-stage">
+                <canvas id="court2d-canvas" class="court2d-canvas"></canvas>
+            </div>
+        </section>
+
+        <!-- ====================================================
+             TAB 4: ADU CEPAT (SPEED & DISTANCE TELEMETRY)
+             ==================================================== -->
+        <section class="tab-panel" id="panel-aducepat" role="tabpanel">
+            <div class="telemetry-layout">
+                <div class="telemetry-chart-card glass-card">
+                    <div class="card-head">
+                        <div>
+                            <h3>⚡ Kurva Kecepatan Real-Time (km/jam)</h3>
+                            <p class="card-sub">Pilih 2 atau lebih pemain di bawah untuk membandingkan akselerasi — klik grafik untuk melompat ke detik tersebut.</p>
+                        </div>
+                        <div class="chart-quick-actions">
+                            <button type="button" class="tb-mini-btn" onclick="selectTopSprinters(4)">🔥 Top 4 Tercepat</button>
+                            <button type="button" class="tb-mini-btn" onclick="clearSpeedSelection()">Reset Pilihan</button>
+                        </div>
+                    </div>
+
+                    <div class="player-selector-strip" id="speed-player-chips"></div>
+
+                    <div class="speed-chart-wrap" id="speed-chart-wrap">
+                        <canvas id="speed-chart-canvas"></canvas>
+                        <div class="chart-tooltip" id="speed-chart-tooltip" style="display:none;"></div>
+                    </div>
+                </div>
+
+                <div class="telemetry-table-card glass-card">
+                    <div class="card-head">
+                        <h3>🏆 Papan Peringkat Kecepatan &amp; Jarak</h3>
+                        <span class="card-badge" id="telemetry-player-count">0 Pemain</span>
+                    </div>
+                    <div class="table-scroll">
+                        <table class="telemetry-table">
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>Pemain</th>
+                                    <th>Tim</th>
+                                    <th class="num">Puncak (km/j)</th>
+                                    <th class="num">Rata2 (km/j)</th>
+                                    <th class="num">Jarak (m)</th>
+                                    <th>Aksi</th>
+                                </tr>
+                            </thead>
+                            <tbody id="telemetry-leaderboard-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ====================================================
+             TAB 5: ANALISIS (AUTOMATED TACTICAL INSIGHTS)
+             ==================================================== -->
+        <section class="tab-panel" id="panel-analisis" role="tabpanel">
+            <div class="analysis-grid">
+                <!-- Card 1: Defensive Gap & Nearest Defender -->
+                <article class="glass-card insight-card">
+                    <div class="insight-head">
+                        <span class="insight-icon teal">🛡️</span>
+                        <div>
+                            <h3>Celah Pertahanan &amp; Jarak Bek Terdekat</h3>
+                            <p class="card-sub">Deteksi otomatis penetrasi area 6m/9m &amp; jarak pengawalan lawan</p>
+                        </div>
+                    </div>
+                    <div class="kpi-row" id="analysis-gap-kpis"></div>
+                    <div class="moment-list" id="analysis-gap-moments"></div>
+                </article>
+
+                <!-- Card 2: Sprint Peak & Transition -->
+                <article class="glass-card insight-card">
+                    <div class="insight-head">
+                        <span class="insight-icon amber">⚡</span>
+                        <div>
+                            <h3>Puncak Sprint &amp; Transisi</h3>
+                            <p class="card-sub">Pemain tercepat &amp; momen akselerasi tertinggi pada klip</p>
+                        </div>
+                    </div>
+                    <div class="sprint-hero" id="analysis-sprint-hero"></div>
+                    <div class="moment-list" id="analysis-sprint-list"></div>
+                </article>
+
+                <!-- Card 3: Team Distance Comparison -->
+                <article class="glass-card insight-card">
+                    <div class="insight-head">
+                        <span class="insight-icon sky">🏃</span>
+                        <div>
+                            <h3>Jarak Tempuh Tim (Tim A vs Tim B)</h3>
+                            <p class="card-sub">Perbandingan beban gerak total &amp; intensitas rata-rata</p>
+                        </div>
+                    </div>
+                    <div class="team-compare-box" id="analysis-team-compare"></div>
+                </article>
+
+                <!-- Card 4: Coach Notes & Export -->
+                <article class="glass-card insight-card">
+                    <div class="insight-head">
+                        <span class="insight-icon violet">📝</span>
+                        <div>
+                            <h3>Catatan Pelatih &amp; Ekspor Laporan</h3>
+                            <p class="card-sub">Tersimpan otomatis di perangkat (localStorage)</p>
+                        </div>
+                    </div>
+                    <textarea id="coach-notes-input" class="coach-notes-textarea" placeholder="Tulis evaluasi pola serangan, celah bek, timing back-cross, atau catatan briefing pemain di sini..."></textarea>
+                    <div class="notes-footer">
+                        <span class="notes-saved-hint" id="notes-saved-status">Tersimpan otomatis</span>
+                        <div class="notes-export-btns">
+                            <button type="button" class="tb-mini-btn" onclick="exportAnalysisReport('txt')">📄 Ekspor Ringkasan (.TXT)</button>
+                            <button type="button" class="tb-mini-btn primary-mini" onclick="exportAnalysisReport('json')">💾 Ekspor Paket (.JSON)</button>
+                        </div>
+                    </div>
+                </article>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- ========================================================
+         SLIDE-IN ROSTER & PLAYER EDITOR SIDEBAR
+         ======================================================== -->
+    <aside class="roster-drawer" id="roster-drawer" aria-label="Editor Roster Pemain">
+        <div class="drawer-header">
+            <div>
+                <h3>👥 Roster &amp; Identitas Pemain</h3>
+                <p>Klik pemain untuk sorot di 3D/2D atau ubah nomor &amp; nama langsung.</p>
+            </div>
+            <button type="button" class="drawer-close" onclick="toggleRosterDrawer(false)">✕</button>
+        </div>
+        <div class="drawer-body" id="roster-drawer-body"></div>
+    </aside>
+</div>
+
+<!-- ============================================================
+     UNIFIED SHARED TIMELINE & PLAYBACK BAR (ALL 5 TABS)
+     ============================================================ -->
+<footer class="studio-playback-bar">
+    <div class="pb-left">
+        <button type="button" class="pb-btn" onclick="stepTime(-2)" title="Mundur 2 detik">⏪ 2s</button>
+        <button type="button" class="pb-btn" onclick="stepFrame(-1)" title="Mundur 1 frame (←)">⏮ 1f</button>
+        <button type="button" class="pb-btn play-main" id="btn-play-pause" onclick="togglePlayback()" title="Play / Pause (Spasi)">▶ Play</button>
+        <button type="button" class="pb-btn" onclick="stepFrame(1)" title="Maju 1 frame (→)">1f ⏭</button>
+        <button type="button" class="pb-btn" onclick="stepTime(2)" title="Maju 2 detik">2s ⏩</button>
+    </div>
+
+    <div class="pb-scrubber-col">
+        <div class="pb-time-readout mono" id="pb-time-current">00:00.00</div>
+        <div class="pb-slider-wrap">
+            <input type="range" id="pb-scrubber" min="0" max="12" step="0.01" value="0" aria-label="Timeline Scrubber">
+            <div class="pb-key-markers" id="pb-key-markers"></div>
+        </div>
+        <div class="pb-time-readout mono muted" id="pb-time-total">00:12.00</div>
+        <div class="pb-frame-pill mono" id="pb-frame-readout">Frame 0 / 0</div>
+    </div>
+
+    <div class="pb-right">
+        <div class="pb-speed-group" role="group" aria-label="Kecepatan Putar">
+            <button type="button" class="spd-btn" data-rate="0.25" onclick="setPlaybackRate(0.25)">0.25x</button>
+            <button type="button" class="spd-btn" data-rate="0.5" onclick="setPlaybackRate(0.5)">0.5x</button>
+            <button type="button" class="spd-btn" data-rate="0.75" onclick="setPlaybackRate(0.75)">0.75x</button>
+            <button type="button" class="spd-btn active" data-rate="1" onclick="setPlaybackRate(1)">1x</button>
+            <button type="button" class="spd-btn" data-rate="1.5" onclick="setPlaybackRate(1.5)">1.5x</button>
+        </div>
+        <button type="button" class="pb-btn loop-btn active" id="btn-loop-toggle" onclick="toggleLoop()" title="Ulangi klip otomatis">🔁 Loop</button>
     </div>
 </footer>
 
-<!-- MODAL: MATCH & ROSTER SETUP / LOAD -->
-<div class="tt-modal-backdrop" id="modal-setup" style="display:none;">
-    <div class="tt-modal large">
-        <div class="tt-modal-hdr">
-            <h3>⚙️ Pengaturan Pertandingan &amp; Roster (14 vs 14)</h3>
-            <button type="button" class="tt-modal-close" onclick="closeModal('modal-setup')">&times;</button>
-        </div>
-        <div class="tt-modal-body">
-            <div class="tt-setup-sources">
-                <button type="button" class="tt-btn-sm" onclick="loadFromActiveMatchData()">📥 Muat Pertandingan Aktif (AWIM)</button>
-                <button type="button" class="tt-btn-sm" onclick="resetToNeutralPlaceholders()">🔄 Reset ke Placeholder Netral</button>
-                <div class="tt-saved-select-wrap">
-                    <select id="saved-history-select" onchange="loadFromHistoryIndex(this.value)">
-                        <option value="">-- Pilih dari Riwayat Pertandingan --</option>
-                    </select>
-                </div>
-            </div>
+<!-- TOAST CONTAINER -->
+<div class="studio-toast" id="studio-toast"></div>
 
-            <div class="tt-form-row">
-                <div class="tt-form-group">
-                    <label>Judul Pertandingan / Kompetisi</label>
-                    <input type="text" id="setup-match-title" placeholder="Contoh: Final Liga Handball">
-                </div>
-                <div class="tt-form-group">
-                    <label>Durasi Babak (Menit)</label>
-                    <input type="number" id="setup-duration" min="5" max="60" value="30">
-                </div>
-            </div>
-
-            <div class="tt-setup-teams-grid">
-                <div class="tt-setup-team-box">
-                    <div class="tt-form-row">
-                        <div class="tt-form-group">
-                            <label>Nama Tim A</label>
-                            <input type="text" id="setup-teamA-name" placeholder="Tim A">
-                        </div>
-                        <div class="tt-form-group small">
-                            <label>Warna</label>
-                            <input type="color" id="setup-teamA-color" value="#14B8A6">
-                        </div>
-                    </div>
-                    <label class="tt-sub-lbl">Roster Tim A (Format: Nomor, Nama, Posisi — 1 baris per pemain)</label>
-                    <textarea id="setup-teamA-roster" rows="8"></textarea>
-                </div>
-
-                <div class="tt-setup-team-box">
-                    <div class="tt-form-row">
-                        <div class="tt-form-group">
-                            <label>Nama Tim B</label>
-                            <input type="text" id="setup-teamB-name" placeholder="Tim B">
-                        </div>
-                        <div class="tt-form-group small">
-                            <label>Warna</label>
-                            <input type="color" id="setup-teamB-color" value="#F59E0B">
-                        </div>
-                    </div>
-                    <label class="tt-sub-lbl">Roster Tim B (Format: Nomor, Nama, Posisi — 1 baris per pemain)</label>
-                    <textarea id="setup-teamB-roster" rows="8"></textarea>
-                </div>
-            </div>
-        </div>
-        <div class="tt-modal-ftr">
-            <button type="button" class="tt-ctrl-btn" onclick="closeModal('modal-setup')">Batal</button>
-            <button type="button" class="tt-save-btn" onclick="applyMatchSetup()">Terapkan Data</button>
-        </div>
-    </div>
-</div>
-
-<!-- MODAL: QUICK TAG DETAIL (GOL / MISS / FOUL) -->
-<div class="tt-modal-backdrop" id="modal-quicktag" style="display:none;">
-    <div class="tt-modal">
-        <div class="tt-modal-hdr">
-            <h3 id="quicktag-modal-title">Catat Kejadian</h3>
-            <button type="button" class="tt-modal-close" onclick="closeModal('modal-quicktag')">&times;</button>
-        </div>
-        <div class="tt-modal-body">
-            <div class="tt-form-row">
-                <div class="tt-form-group">
-                    <label>Tim</label>
-                    <select id="qt-team" onchange="populateQuickTagPlayers()">
-                        <option value="A">Tim A</option>
-                        <option value="B">Tim B</option>
-                    </select>
-                </div>
-                <div class="tt-form-group">
-                    <label>Pemain</label>
-                    <select id="qt-player"></select>
-                </div>
-            </div>
-            <label class="tt-sub-lbl">Detail / Jenis Aksi:</label>
-            <div class="tt-subtype-grid" id="qt-subtype-grid"></div>
-            <div class="tt-form-group" style="margin-top:10px;">
-                <label>Catatan Tambahan (Opsional)</label>
-                <input type="text" id="qt-note" placeholder="Contoh: Wing kiri, rebound 6m, dll.">
-            </div>
-        </div>
-        <div class="tt-modal-ftr">
-            <button type="button" class="tt-ctrl-btn" onclick="closeModal('modal-quicktag')">Batal</button>
-        </div>
-    </div>
-</div>
-
-<!-- MODAL: INSTANT SUBSTITUTION -->
-<div class="tt-modal-backdrop" id="modal-sub" style="display:none;">
-    <div class="tt-modal">
-        <div class="tt-modal-hdr">
-            <h3>🔄 Pergantian Pemain (Substitusi)</h3>
-            <button type="button" class="tt-modal-close" onclick="closeModal('modal-sub')">&times;</button>
-        </div>
-        <div class="tt-modal-body">
-            <div class="tt-form-group">
-                <label>Pilih Tim</label>
-                <select id="sub-team" onchange="populateSubDropdowns()">
-                    <option value="A">Tim A</option>
-                    <option value="B">Tim B</option>
-                </select>
-            </div>
-            <div class="tt-form-row" style="margin-top:10px;">
-                <div class="tt-form-group">
-                    <label>Keluar (Court → Bench)</label>
-                    <select id="sub-out"></select>
-                </div>
-                <div class="tt-form-group">
-                    <label>Masuk (Bench → Court)</label>
-                    <select id="sub-in"></select>
-                </div>
-            </div>
-            <p class="tt-modal-hint">Substitusi bekerja langsung meski pemain sedang ditandai Off-Camera / Out of Frame.</p>
-        </div>
-        <div class="tt-modal-ftr">
-            <button type="button" class="tt-ctrl-btn" onclick="closeModal('modal-sub')">Batal</button>
-            <button type="button" class="tt-save-btn" onclick="confirmSubstitution()">🔄 Tukar Sekarang</button>
-        </div>
-    </div>
-</div>
-
-<!-- MODAL: SET-PLAY / SEQUENCE TAG -->
-<div class="tt-modal-backdrop" id="modal-setplay" style="display:none;">
-    <div class="tt-modal">
-        <div class="tt-modal-hdr">
-            <h3>📋 Catat Set-Play / Sequence Taktis</h3>
-            <button type="button" class="tt-modal-close" onclick="closeModal('modal-setplay')">&times;</button>
-        </div>
-        <div class="tt-modal-body">
-            <div class="tt-form-group">
-                <label>Tim Eksekutor</label>
-                <select id="sp-team">
-                    <option value="A">Tim A</option>
-                    <option value="B">Tim B</option>
-                </select>
-            </div>
-            <div class="tt-subtype-grid" style="margin-top:10px;">
-                <button type="button" class="tt-subtype-btn" onclick="logSetPlay('Crossing / Pick')">🔀 Crossing / Pick</button>
-                <button type="button" class="tt-subtype-btn" onclick="logSetPlay('Fastbreak')">⚡ Fastbreak</button>
-                <button type="button" class="tt-subtype-btn" onclick="logSetPlay('7v6 Empty Goal')">🥅 7v6 Empty Goal</button>
-                <button type="button" class="tt-subtype-btn" onclick="logSetPlay('Pivot Play')">🎯 Pivot Play</button>
-                <button type="button" class="tt-subtype-btn" onclick="logSetPlay('Wing Isolation')">🪽 Wing Isolation</button>
-                <button type="button" class="tt-subtype-btn" onclick="logSetPlay('Pressing 3-2-1')">🛡️ Pressing 3-2-1</button>
-            </div>
-            <div class="tt-form-group" style="margin-top:10px;">
-                <label>Nama Pola Kustom</label>
-                <div class="tt-form-row">
-                    <input type="text" id="sp-custom" placeholder="Contoh: Pola 2-4 Kanan">
-                    <button type="button" class="tt-save-btn" onclick="logSetPlay(document.getElementById('sp-custom').value || 'Set-Play')">Catat</button>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- MODAL: 1-CLICK AI TRACK BINDING / RE-LINKING -->
-<div class="tt-modal-backdrop" id="modal-track-bind" style="display:none;">
-    <div class="tt-modal">
-        <div class="tt-modal-hdr">
-            <h3 id="bind-modal-title">🤖 Hubungkan Track AI ke Pemain</h3>
-            <button type="button" class="tt-modal-close" onclick="closeModal('modal-track-bind')">&times;</button>
-        </div>
-        <div class="tt-modal-body">
-            <div class="tt-bind-info-row" id="bind-track-info"></div>
-            <div id="bind-quick-active-wrap" style="display:none;">
-                <button type="button" class="tt-save-btn" style="width:100%;" id="btn-bind-active-player" onclick="bindTrackToActivePlayer()">
-                    ⚡ 1-Klik Hubungkan ke Pemain Aktif
-                </button>
-            </div>
-            <div class="tt-bind-teams-grid">
-                <div>
-                    <div class="tt-sub-lbl" id="bind-label-A">Tim A (Court)</div>
-                    <div class="tt-bind-player-list" id="bind-list-A"></div>
-                </div>
-                <div>
-                    <div class="tt-sub-lbl" id="bind-label-B">Tim B (Court)</div>
-                    <div class="tt-bind-player-list" id="bind-list-B"></div>
-                </div>
-            </div>
-        </div>
-        <div class="tt-modal-ftr">
-            <button type="button" class="tt-ctrl-btn danger" id="btn-unbind-track" onclick="unbindCurrentTrack()" style="display:none;">Lepas Tautan</button>
-            <button type="button" class="tt-ctrl-btn" onclick="closeModal('modal-track-bind')">Tutup</button>
-        </div>
-    </div>
-</div>
-
-<!-- TOAST NOTIFICATION -->
-<div id="tt-toast" class="tt-toast"></div>
-
-<script src="tactical-tracker.js"></script>
+<script src="tactical-tracker.js" defer></script>
 </body>
 </html>
