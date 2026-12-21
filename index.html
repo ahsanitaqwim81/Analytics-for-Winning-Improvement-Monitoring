@@ -70,11 +70,13 @@
 
         /* ============ HOMEPAGE ============ */
         #homepage-screen {
+            min-height: 100dvh;
             display: flex;
             flex-direction: column;
             justify-content: center;
             align-items: center;
-            height: 100vh;
+            padding: max(20px, env(safe-area-inset-top)) 20px max(20px, env(safe-area-inset-bottom));
+            box-sizing: border-box;
             background: url('background beranda.png') center/cover no-repeat;
             background-size: cover;
             background-position: center;
@@ -93,7 +95,11 @@
         .home-content {
             position: relative;
             z-index: 1;
-            text-align: center
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            width: 100%;
         }
 
         /* ============ FULLSCREEN VIDEO INTRO SPLASH ============ */
@@ -160,44 +166,33 @@
             transform: scale(0.96);
         }
 
-        /* ============ BRAND LOGO PILLS ============ */
-        .home-top-brand {
-            position: absolute;
-            top: max(18px, env(safe-area-inset-top, 18px));
-            left: max(20px, env(safe-area-inset-left, 20px));
-            z-index: 2;
-            display: inline-flex;
-            align-items: center;
-            background: #ffffff;
-            padding: 4px 10px;
-            border-radius: 8px;
-            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
-        }
-
-        .home-top-brand img {
-            height: 28px;
-            width: auto;
-            display: block;
-            object-fit: contain;
-        }
-
+        /* ============ BRAND LOGO ============ */
         .logo-badge {
+            position: relative;
+            z-index: 1;
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            background: #ffffff;
-            padding: 14px 26px;
-            border-radius: 16px;
-            margin-bottom: 14px;
-            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+            margin: 0 auto clamp(14px, 2.4dvh, 26px);
+        }
+
+        .logo-badge::before {
+            content: '';
+            position: absolute;
+            inset: -24px -52px;
+            z-index: -1;
+            pointer-events: none;
+            background: radial-gradient(ellipse at center, rgba(8, 15, 30, 0.62) 0%, rgba(8, 15, 30, 0.36) 52%, rgba(8, 15, 30, 0) 78%);
         }
 
         .logo-badge-img {
-            height: 86px;
+            height: clamp(150px, 27dvh, 240px);
             width: auto;
-            max-width: min(72vw, 240px);
+            max-width: 80vw;
             display: block;
+            margin: 0 auto;
             object-fit: contain;
+            filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.8)) drop-shadow(0 0 18px rgba(0, 0, 0, 0.45));
         }
 
         .sidebar-brand-row {
@@ -224,32 +219,37 @@
             object-fit: contain;
         }
 
-        .logo-sub {
-            color: rgba(255, 255, 255, .65);
-            font-size: 14px;
-            letter-spacing: 5px;
-            text-transform: uppercase;
-            margin-bottom: 50px;
-            font-weight: 500
-        }
-
         .menu-group {
             display: flex;
             flex-direction: column;
-            gap: 12px;
-            width: 280px
+            gap: clamp(9px, 1.3dvh, 14px);
+            width: min(88vw, 340px);
+            margin: 0 auto;
+        }
+
+        @media (min-width: 700px) and (orientation: portrait) {
+            .menu-group {
+                width: min(88vw, 380px);
+                max-width: 380px;
+            }
         }
 
         .menu-btn {
             background: rgba(255, 255, 255, .1);
             color: white;
             border: 1px solid rgba(255, 255, 255, .2);
-            padding: 16px 30px;
-            font-size: 15px;
-            font-weight: 600;
+            padding: clamp(11px, 1.55dvh, 16px) 20px;
+            min-height: 44px;
+            font-size: clamp(0.92rem, 1.55dvh, 1.05rem);
+            line-height: 1.25;
+            font-weight: 700;
             border-radius: 10px;
-            letter-spacing: 2px;
+            letter-spacing: 1.5px;
             text-transform: uppercase;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
             transition: all .25s;
             backdrop-filter: blur(6px)
         }
@@ -1744,32 +1744,7 @@
 
             /* ---- HOMEPAGE ---- */
             #homepage-screen {
-                height: 100svh;
-                padding: 24px 20px;
-            }
-
-            .logo-badge {
-                padding: 10px 20px;
-                border-radius: 14px;
-            }
-
-            .logo-badge-img {
-                height: 68px;
-            }
-
-            .logo-sub {
-                font-size: 12px;
-                letter-spacing: 3px;
-                margin-bottom: 36px;
-            }
-
-            .menu-group {
-                width: min(320px, 90vw);
-            }
-
-            .menu-btn {
-                padding: 14px 24px;
-                font-size: 14px;
+                min-height: 100dvh;
             }
 
             /* ---- SETUP SCREEN ---- */
@@ -1933,14 +1908,10 @@
 
     <!-- HOMEPAGE -->
     <div id="homepage-screen">
-        <div class="home-top-brand">
-            <img src="assets/logo.png" alt="AWIM Handball Statistics">
-        </div>
         <div class="home-content">
             <div class="logo-badge">
-                <img src="assets/logo.png" alt="AWIM — Analytics for Winning Improvement Monitoring" class="logo-badge-img">
+                <img src="assets/logo-putih.png" alt="AWIM — Analytics for Winning Improvement Monitoring" class="logo-badge-img">
             </div>
-            <div class="logo-sub">Handball Live Statistics</div>
             <div class="menu-group">
                 <button class="menu-btn primary" onclick="goToSetup()">&#9654; New Match</button>
                 <button class="menu-btn" onclick="openJoinMatchModal()">&#128279; Gabung Match (Kode)</button>
