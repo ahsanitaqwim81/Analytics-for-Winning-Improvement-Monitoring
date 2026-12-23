@@ -354,22 +354,35 @@ function hydrateMatchDataFromFirestoreDoc(mDoc) {
         scoreB: Number(mDoc.summaryScoreB) || 0,
         scoreDeltaA: Number(mDoc.scoreDeltaA) || 0,
         scoreDeltaB: Number(mDoc.scoreDeltaB) || 0,
-        currentPeriod: Number(timer.half) || 1,
+        currentPeriod: Number(mDoc.currentPeriod || timer.half) || 1,
         timer: {
             running: Boolean(timer.running),
             startedAt: timer.startedAt ?? null,
             elapsedSec: Number(timer.elapsedSec) || 0,
-            half: Number(timer.half) || 1
+            half: Number(mDoc.currentPeriod || timer.half) || 1
         },
         timeLeft: computeLiveTimeLeft(timer),
         timeoutsA: 3,
         timeoutsB: 3,
-        sideSwapped: Boolean(mDoc.sideSwapped),
+        sideSwapped: typeof mDoc.sideSwapped === 'boolean'
+            ? mDoc.sideSwapped
+            : ((Number(mDoc.currentPeriod || timer.half) || 1) % 2 === 0),
         status: mDoc.status || 'live',
         isFinished: mDoc.status === 'finished',
         finishedAt: mDoc.finishedAt || null,
         events: prevEvents
     };
+}
+
+function applySideSwap() {
+    const swapped = Boolean(matchData?.sideSwapped);
+    if (document.body?.classList) {
+        document.body.classList.toggle('sides-swapped', swapped);
+    }
+    const sb = document.querySelector?.('.scoreboard-bar');
+    if (sb?.classList) sb.classList.toggle('sides-swapped', swapped);
+    const dash = document.querySelector?.('.main-dashboard');
+    if (dash?.classList) dash.classList.toggle('sides-swapped', swapped);
 }
 
 function startLocalTimerTicker() {
@@ -487,6 +500,7 @@ async function attachRealtimeMatchSync(matchCode) {
             hydrateMatchDataFromFirestoreDoc(mDoc);
             applySyncedTimer(mDoc.timer);
             recomputeStateFromEvents(chronoEvents);
+            applySideSwap();
             saveState();
             renderAll();
             renderLog();
@@ -564,6 +578,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!matchData.scoreA)        matchData.scoreA = 0;
         if (!matchData.scoreB)        matchData.scoreB = 0;
         if (!matchData.currentPeriod) matchData.currentPeriod = 1;
+        if (typeof matchData.sideSwapped !== 'boolean') {
+            matchData.sideSwapped = (Number(matchData.currentPeriod) % 2 === 0);
+        }
         if (matchData.timeLeft == null)
             matchData.timeLeft = (matchData.info?.duration || 30) * 60;
         if (!matchData.timer) {
@@ -608,6 +625,8 @@ function renderAll() {
     const pl = 'BABAK ' + matchData.currentPeriod;
     document.getElementById('period-label').innerText    = pl;
     document.getElementById('nav-period-label').innerText = pl;
+
+    applySideSwap();
 
     if (!matchData.teamA.playerState) {
         matchData.teamA.playerState = {};
@@ -884,28 +903,53 @@ function startNextPeriod() {
     matchData.timer = { running: false, startedAt: null, elapsedSec: 0, half: matchData.currentPeriod };
     timeoutsA = timeoutsB = 3;
     matchData.timeoutsA = matchData.timeoutsB = 3;
-    matchData.sideSwapped = !matchData.sideSwapped;
+    // Odd periods (1, 3) => false, Even periods (2, 4) => true
+    matchData.sideSwapped = (matchData.currentPeriod % 2 === 0);
     lastWarnedSec = null;
 
     document.getElementById('period-overlay').classList.remove('show');
-    addEvent({ type: 'PERIOD_START', half: matchData.currentPeriod, period: matchData.currentPeriod, matchTime: getFormattedTime(), time: getFormattedTime() });
-    saveState();
-    (async () => {
-        try {
-            const fb = await getFirebase();
-            if (fb && activeMatchCode) {
-                await fb.updateMatchFields(activeMatchCode, {
-                    timer: matchData.timer,
-                    sideSwapped: matchData.sideSwapped
-                });
-            }
-        } catch (err) { console.warn('Firestore period sync offline:', err); }
-    })();
+    applySideSwap();
     renderAll();
     updateTimerDisplay();
     updateTimeoutDisplay();
+
+    addEvent({ type: 'PERIOD_START', half: matchData.currentPeriod, period: matchData.currentPeriod, matchTime: getFormattedTime(), time: getFormattedTime() });
+    saveState();
+
+    const activeMatchId = getActiveMatchId();
+    (async () => {
+        try {
+            const fb = await getFirebase();
+            if (fb && activeMatchId) {
+                const payload = {
+                    currentPeriod: matchData.currentPeriod,
+                    timer: matchData.timer,
+                    sideSwapped: matchData.sideSwapped,
+                    updatedAt: fb.serverTimestamp()
+                };
+                if (fb.db && fb.updateDoc && fb.doc) {
+                    try {
+                        await fb.updateDoc(fb.doc(fb.db, 'matches', activeMatchId), payload);
+                    } catch (updErr) {
+                        // Fallback to setDoc merge if document wasn't created yet
+                        await fb.setDoc(fb.doc(fb.db, 'matches', activeMatchId), payload, { merge: true });
+                    }
+                } else {
+                    await fb.updateMatchFields(activeMatchId, {
+                        currentPeriod: matchData.currentPeriod,
+                        timer: matchData.timer,
+                        sideSwapped: matchData.sideSwapped
+                    });
+                }
+                console.log('[AWIM-SYNC] Period & sideSwapped updated:', matchData.currentPeriod, matchData.sideSwapped, activeMatchId);
+            }
+        } catch (err) {
+            console.error('[AWIM-SYNC] Period & sideSwapped update FAILED:', err);
+        }
+    })();
+
     renderLog();
-    showToast('Babak ' + matchData.currentPeriod + ' dimulai!', 'success');
+    showToast(`Babak ${matchData.currentPeriod} dimulai! Sisi lapangan ditukar.`, 'success');
 }
 function endMatch() {
     if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }

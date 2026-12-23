@@ -144,10 +144,64 @@ button { cursor: pointer; font-family: inherit; }
     cursor: pointer;
     transition: background 0.1s;
 }
-.home-panel .team-score { order: 99; }
-.away-panel .team-score { order: -1; border-left: none; border-right: 2px solid #ccc; }
-.away-panel .jersey-indicator { order: 99; }
-.away-panel { flex-direction: row-reverse; }
+.home-panel { order: 1; flex-direction: row; }
+.home-panel .jersey-indicator { order: 1; }
+.home-panel .team-info { order: 2; text-align: left; }
+.home-panel .team-score { order: 3; border-left: 2px solid #ccc; border-right: none; }
+
+.timer-center { order: 2; }
+
+.away-panel { order: 3; flex-direction: row; }
+.away-panel .team-score { order: 1; border-left: none; border-right: 2px solid #ccc; }
+.away-panel .team-info { order: 2; text-align: right; }
+.away-panel .jersey-indicator { order: 3; }
+
+/* Half-time / Even-Period Side Swap (Team B moves Left, Team A moves Right, Timer stays Center) */
+body.sides-swapped .scoreboard-bar .away-panel,
+.scoreboard-bar.sides-swapped .away-panel {
+    order: 1;
+}
+body.sides-swapped .scoreboard-bar .away-panel .jersey-indicator,
+.scoreboard-bar.sides-swapped .away-panel .jersey-indicator {
+    order: 1;
+}
+body.sides-swapped .scoreboard-bar .away-panel .team-info,
+.scoreboard-bar.sides-swapped .away-panel .team-info {
+    order: 2;
+    text-align: left;
+}
+body.sides-swapped .scoreboard-bar .away-panel .team-score,
+.scoreboard-bar.sides-swapped .away-panel .team-score {
+    order: 3;
+    border-left: 2px solid #ccc;
+    border-right: none;
+}
+
+body.sides-swapped .scoreboard-bar .timer-center,
+.scoreboard-bar.sides-swapped .timer-center {
+    order: 2;
+}
+
+body.sides-swapped .scoreboard-bar .home-panel,
+.scoreboard-bar.sides-swapped .home-panel {
+    order: 3;
+}
+body.sides-swapped .scoreboard-bar .home-panel .team-score,
+.scoreboard-bar.sides-swapped .home-panel .team-score {
+    order: 1;
+    border-left: none;
+    border-right: 2px solid #ccc;
+}
+body.sides-swapped .scoreboard-bar .home-panel .team-info,
+.scoreboard-bar.sides-swapped .home-panel .team-info {
+    order: 2;
+    text-align: right;
+}
+body.sides-swapped .scoreboard-bar .home-panel .jersey-indicator,
+.scoreboard-bar.sides-swapped .home-panel .jersey-indicator {
+    order: 3;
+}
+
 .team-score:hover { background: var(--gray-bg); }
 
 /* Timer Block */
@@ -205,12 +259,26 @@ button { cursor: pointer; font-family: inherit; }
    ============================ */
 .main-dashboard {
     display: grid;
+    grid-template-areas: "rosterA actionsA court actionsB rosterB log";
     grid-template-columns: 120px 72px 1fr 72px 120px 180px;
     flex-grow: 1;
     padding: 10px 12px;
     gap: 10px;
     min-height: 0;
     overflow: hidden;
+}
+
+.left-roster { grid-area: rosterA; }
+.left-actions { grid-area: actionsA; }
+.court-area-wrapper { grid-area: court; }
+.right-actions { grid-area: actionsB; }
+.right-roster { grid-area: rosterB; }
+.log-section { grid-area: log; }
+
+/* Swapped workspace: Team B on Left (roster outer, actions next to court), Team A on Right */
+body.sides-swapped .main-dashboard,
+.main-dashboard.sides-swapped {
+    grid-template-areas: "rosterB actionsB court actionsA rosterA log";
 }
 
 /* ============================
@@ -1000,6 +1068,13 @@ button { cursor: pointer; font-family: inherit; }
         grid-template-rows: 1fr auto;
         gap: 8px;
         padding: 8px;
+    }
+
+    body.sides-swapped .main-dashboard,
+    .main-dashboard.sides-swapped {
+        grid-template-areas: 
+          "rosterB actionsB court actionsA rosterA"
+          "log log log log log";
     }
 
     .left-roster { grid-area: rosterA; }
